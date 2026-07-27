@@ -922,11 +922,12 @@ def recon_sinogram(SinoGram, method = 'astra', plot_flag = True, **kwargs):
     args_mlem = {"central_mask_radius": kwargs.get("central_mask_radius", 25),
                  "mask_central_zingers": kwargs.get("mask_central_zingers", False),
                  "apply_halfmask": kwargs.get("apply_halfmask", False),
-                 "niter": kwargs.get("niter", 20)}                                # for mlem
-    args_astra = {"niter": kwargs.get("niter", 20),                               # for astra
-    "astra_method": kwargs.get("astra_method", "SIRT_CUDA")}           # method for astra, allowed_methods: "BP", "SIRT", "BP_CUDA", "FBP_CUDA", "SIRT_CUDA", "SART_CUDA", "CGLS_CUDA", "EM_CUDA"
+                 "niter": kwargs.get("niter", 20)}                               # for mlem
+    args_astra = {"niter": kwargs.get("niter", 20),
+                  "astra_method": kwargs.get("astra_method", "SIRT_CUDA")}       # for astra, allowed_methods: "BP", "SIRT", "BP_CUDA", "FBP_CUDA", "SIRT_CUDA", "SART_CUDA", "CGLS_CUDA", "EM_CUDA"
+    
     if method == 'iradon':
-        rec = ImageD11.sinograms.roi_iradon.run_iradon(SinoGram['ssino'], SinoGram['sinoangles'], **args, **args_iradon)        
+        rec = ImageD11.sinograms.roi_iradon.run_iradon(SinoGram['ssino'], SinoGram['sinoangles'], **args, **args_iradon)
     elif method == 'mlem':
         rec = ImageD11.sinograms.roi_iradon.run_mlem(SinoGram['ssino'], SinoGram['sinoangles'], **args, **args_mlem)
     elif method == 'astra':

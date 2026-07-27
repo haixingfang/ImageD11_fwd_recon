@@ -1144,7 +1144,8 @@ def ori_discretize_mtex(crystal_system, plot_flag=False, verbose=1):
     if os.path.exists(filename):
         R = np.loadtxt(filename, delimiter=',')
     else:
-        raise FileNotFoundError("{} does not exist!".format(filename))
+        # raise FileNotFoundError("{} does not exist!".format(filename)) # FileNotFoundError was introduced in Python 3.3
+        raise ValueError("{} does not exist!".format(filename))
 
     q = []
     euler_angles = []

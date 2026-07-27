@@ -49,12 +49,12 @@ def convert_cf2xrd(cf, bin_start = 0.5, bin_step = 0.005, bin_end = None, plot_f
     ## Plot the histogram
     if plot_flag:
         plt.figure(figsize=(10, 6))
-        plt.bar(bin_edges[:-1], hist, width=bin_step, align='edge', 
+        plt.bar(bin_edges[:-1], hist, width=bin_step, align='edge',
             edgecolor='black', alpha=0.7)
         plt.xlim([bin_start, bin_end + 2*bin_step])
         plt.xlabel('2-theta (deg)', fontsize=12)
         plt.ylabel('Intensity (a.u.)', fontsize=12)
-        plt.title(f'XRD profile (2-theta step = {bin_step} deg)', fontsize=14)
+        plt.title('XRD profile (2-theta step = {} deg)'.format(bin_step), fontsize=14)
         plt.grid(axis='y', alpha=0.5)
         plt.show()
     return xy
@@ -67,9 +67,9 @@ def plot_strain(eps, title_name = None, norm_values = [-2e-3, 2e-3]):
     #      eps, full strain tensor N*M*3*3 array
     fig, axs = plt.subplots(3,3, sharex=True, sharey=True, layout='constrained', figsize=(10,10))
     cmap = cm.get_cmap('RdBu_r')
-    print(f'eps value range: {np.nanmin(eps)} and {np.nanmax(eps)}')
+    print('eps value range: {} and {}'.format(np.nanmin(eps), np.nanmax(eps)))
     if title_name is not None:
-        print(f'Plot for {title_name}')
+        print('Plot for {}'.format(title_name))
     normalizer = Normalize(norm_values[0], norm_values[1])
     im = cm.ScalarMappable(norm=normalizer, cmap=cmap)
     
@@ -77,7 +77,7 @@ def plot_strain(eps, title_name = None, norm_values = [-2e-3, 2e-3]):
         for j in range(3):
             axs[i,j].imshow(eps[:, :, i, j], origin="lower", cmap=cmap, norm=normalizer)
             #axs[i,j].imshow(eps[:, :, i, j], origin="lower", cmap=cmap)
-            axs[i,j].set_title(f'eps_{i+1}{j+1}')
+            axs[i,j].set_title('eps_{}{}'.format(i+1, j+1))
     fig.supxlabel('< Lab Y axis')
     fig.supylabel('Lab X axis')
     fig.colorbar(im, ax=axs.ravel().tolist())
@@ -94,7 +94,7 @@ def plot_hydrostatic_strain(eps, slice_no=None, axis=0, title_name=None, vmin=No
         eps_hydro: hyrostatic strain
     """
     eps_hydro = (eps[..., 0, 0] + eps[..., 1, 1] + eps[..., 2, 2])/3
-    print(f'eps value range: {np.nanmin(eps_hydro)} and {np.nanmax(eps_hydro)}')
+    print('eps value range: {} and {}'.format(np.nanmin(eps_hydro), np.nanmax(eps_hydro)))
 
     # Default slice = middle slice
     if slice_no is None:
@@ -116,10 +116,7 @@ def plot_hydrostatic_strain(eps, slice_no=None, axis=0, title_name=None, vmin=No
     plt.figure(figsize=(8, 6))
     im = plt.imshow(eps_slice, origin="lower", cmap=cm.get_cmap('RdBu_r'), vmin=-1.1e-3 if vmin is None else vmin, vmax=1.1e-3 if vmax is None else vmax)
     if title_name is None:
-        plt.title(
-            f'Hydrostatic strain '
-            f'(axis={axis}, slice={slice_no})'
-        )
+        plt.title('Hydrostatic strain (axis={}, slice={})'.format(axis, slice_no))
     else:
         plt.title(title_name)
     plt.xlabel(xlabel)
@@ -140,7 +137,7 @@ def plot_deviatoric_strain(eps, slice_no=None, axis=0, norm_values = [-2e-3, 2e-
     """
     eps_hydro = (eps[..., 0, 0] + eps[..., 1, 1] + eps[..., 2, 2])/3
     eps_dev = eps - eps_hydro[:,:,:,None, None]
-    print(f'eps_dev value range: {np.nanmin(eps_dev)} and {np.nanmax(eps_dev)}')
+    print('eps_dev value range: {} and {}'.format(np.nanmin(eps_dev), np.nanmax(eps_dev)))
     # Default slice = middle slice
     if slice_no is None:
         slice_no = eps_dev.shape[axis] // 2
@@ -165,10 +162,10 @@ def plot_deviatoric_strain(eps, slice_no=None, axis=0, norm_values = [-2e-3, 2e-
     im = cm.ScalarMappable(norm=normalizer, cmap=cmap)
     for i in range(3):
         for j in range(3):
-            print(f'eps_dev_{i}{j} value range: {np.nanmin(eps_slice[:,:,i,j])} to {np.nanmax(eps_slice[:,:,i,j])}')
+            print('eps_dev_{i}{j} value range: {} to {}'.format(np.nanmin(eps_slice[:,:,i,j]), np.nanmax(eps_slice[:,:,i,j])))
             # axs[i,j].imshow(eps_dev[:, :, i, j], origin="lower", cmap=cmap, norm=normalizer, interpolation='nearest')
             axs[i,j].imshow(eps_slice[:, :, i, j], origin="lower", cmap=cmap, norm=normalizer, interpolation='nearest')
-            axs[i,j].set_title(f'eps_dev_{i+1}{j+1}')
+            axs[i,j].set_title('eps_dev_{}{}'.format(i+1, j+1))
     fig.supxlabel(xlabel)
     fig.supylabel(ylabel)
     fig.colorbar(im, ax=axs.ravel().tolist(), label='$\epsilon_{dev}$')    
@@ -199,7 +196,7 @@ def plot_equivalent_strain(eps, slice_no=None, axis=0, title_name=None, vmin=Non
     diff3 = eps_xx - eps_zz
     shear = eps_yz**2 + eps_zx**2 + eps_xy**2
     equivalent_strain = (1/3) * np.sqrt(2*(diff1**2 + diff2**2 + diff3**2) + (3/2)*shear)
-    print(f'eps value range: {np.nanmin(equivalent_strain)} and {np.nanmax(equivalent_strain)}')
+    print('eps value range: {} and {}'.format(np.nanmin(equivalent_strain), np.nanmax(equivalent_strain)))
 
     # Default slice = middle slice
     if slice_no is None:
@@ -222,10 +219,7 @@ def plot_equivalent_strain(eps, slice_no=None, axis=0, title_name=None, vmin=Non
     plt.figure(figsize=(8, 6))
     im = plt.imshow(eps_slice, origin="lower", cmap=cm.get_cmap('RdBu_r'), vmin=4e-5 if vmin is None else vmin, vmax=2e-3 if vmax is None else vmax)
     if title_name is None:
-        plt.title(
-            f'Equivalent strain '
-            f'(axis={axis}, slice={slice_no})'
-        )
+        plt.title('Equivalent strain (axis={}, slice={})'.format(axis, slice_no))
     else:
         plt.title(title_name)
     plt.xlabel(xlabel)
@@ -251,7 +245,7 @@ def plot_von_mises_stress(sig, slice_no=None, axis=0, title_name=None, vmin = No
     von_mises_stress = np.sqrt((1/2)*(diff1**2 + diff2**2 + diff3**2 + 6*shear)) * 1000 # [MPa]
     sig_min = np.nanmin(von_mises_stress)
     sig_max = np.nanmax(von_mises_stress)
-    print(f'sig value range: {sig_min} and {sig_max}')
+    print('sig value range: {} and {}'.format(sig_min, sig_max))
     
     # Default slice = middle slice
     if slice_no is None:
@@ -274,10 +268,7 @@ def plot_von_mises_stress(sig, slice_no=None, axis=0, title_name=None, vmin = No
     plt.figure(figsize=(8, 6))
     im = plt.imshow(sigma_slice, origin="lower", cmap=cm.get_cmap('RdBu_r'), vmin=sig_min if vmin is None else vmin, vmax=sig_max if vmax is None else vmax)
     if title_name is None:
-        plt.title(
-            f'von Mises stress '
-            f'(axis={axis}, slice={slice_no})'
-        )
+        plt.title('von Mises stress (axis={}, slice={})'.format(axis, slice_no))
     else:
         plt.title(title_name)
     plt.xlabel(xlabel)
@@ -478,7 +469,7 @@ def plot_combined_debye_rings(ringds_list, colors, wavelength, detector_distance
         # Create legend
         legend_patches = [plt.Line2D([0], [0], marker='o', color='w', 
                           markerfacecolor=color, markersize=10, 
-                          label=f'Ring set {i+1}') 
+                          label='Ring set {}'.format(i+1)) 
                          for i, color in enumerate(colors)]
         ax.legend(handles=legend_patches)
         
