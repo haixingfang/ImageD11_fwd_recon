@@ -17,6 +17,7 @@ import os, sys
 import logging
 
 from ImageD11.forward_model import ori_converter
+from ImageD11.forward_model import pars_conversion
 econst = 12.3984
 
 def convert_cf2xrd(cf, bin_start = 0.5, bin_step = 0.005, bin_end = None, plot_flag = True, file_name = 'tth_int.dat'):
@@ -453,7 +454,7 @@ def plot_combined_debye_rings(ringds_list, colors, wavelength, detector_distance
                     (y_coord >= 0) & (y_coord < detector_shape[1])
 
             # Convert color name to RGB
-            rgb = matplotlib.colors.to_rgb(color)
+            rgb = to_rgb(color)
             
             # Set pixels (preserving existing colors)
             combined_im[x_coord[valid], y_coord[valid]] = rgb
@@ -479,9 +480,6 @@ def plot_combined_debye_rings(ringds_list, colors, wavelength, detector_distance
     
     return combined_im
 
-from matplotlib.colors import to_rgb
-from skimage import img_as_float  # For safe image conversion
-from scipy.ndimage import gaussian_filter
 
 def overlay_rings_on_image(background_image, combined_image, alpha=0.7, figsize=(10, 8),sigma=1):
     """
@@ -595,7 +593,7 @@ def sample2grain(sample,U):
     """
     
     sampleMV = symmToMVvec(sample)
-    UinvMV = MVCOBMatrix(transpose(U))
+    UinvMV = MVCOBMatrix(np.transpose(U))
     grainMV = np.dot(UinvMV,sampleMV)
     grain = MVvecToSymm(grainMV)
     return grain
@@ -667,7 +665,7 @@ def formStiffnessMV(crystal_system,c11=None,c12=None,c13=None,c14=None,c15=None,
         full = [c11,c12,c13,0,0,0,c11,c13,0,0,0,c33,0,0,0,c44,0,0,c44,0,c66]
     elif crystal_system == 'tetragonal_low':
         unique_list = 'c11,c12,c13,c16c33,c44,c66'
-        unique = [c11,c12,c13,c16c33,c44,c66]
+        unique = [c11,c12,c13,c16,c33,c44,c66]
         full = [c11,c12,c13,0,0,c16,c11,c13,0,0,-c16,c33,0,0,0,c44,0,0,c44,0,c66]
     elif crystal_system == 'orthorhombic':
         unique_list = 'c11,c12,c13,c22,c23,c33,c44,c55,c66'

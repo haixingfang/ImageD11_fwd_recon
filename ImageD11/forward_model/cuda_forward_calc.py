@@ -924,21 +924,25 @@ def recon_sinogram(SinoGram, method = 'astra', plot_flag = True, **kwargs):
                   "astra_method": kwargs.get("astra_method", "SIRT_CUDA")}       # for astra, allowed_methods: "BP", "SIRT", "BP_CUDA", "FBP_CUDA", "SIRT_CUDA", "SART_CUDA", "CGLS_CUDA", "EM_CUDA"
     
     if method == 'iradon':
-        combined_args = {**args, **args_iradon}
+        combined_args = args.copy()
+        combined_args.update(args_iradon)
         rec = ImageD11.sinograms.roi_iradon.run_iradon(SinoGram['ssino'], SinoGram['sinoangles'], **combined_args)
     elif method == 'mlem':
-        combined_args = {**args, **args_mlem}
+        combined_args = args.copy()
+        combined_args.update(args_mlem)
         rec = ImageD11.sinograms.roi_iradon.run_mlem(SinoGram['ssino'], SinoGram['sinoangles'], **combined_args)
     elif method == 'astra':
         args['workers'] = None
         try:
-            combined_args = {**args, **args_astra}
+            combined_args = args.copy()
+            combined_args.update(args_astra)
             rec = ImageD11.sinograms.sinogram.run_astra(SinoGram['ssino'], SinoGram['sinoangles'], **combined_args)
         except Exception as e:
             print("Failed with astra because {}".format(e))
             print("Try SIRT with CPU only ...it will take longer")
             args_astra['astra_method'] = 'SIRT'
-            combined_args = {**args, **args_astra}
+            combined_args = args.copy()
+            combined_args.update(args_astra)
             rec = ImageD11.sinograms.sinogram.run_astra(SinoGram['ssino'], SinoGram['sinoangles'], **combined_args)
     else:
         raise ValueError("Only support iradon, mlem and astra method")
