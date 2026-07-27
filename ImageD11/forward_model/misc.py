@@ -3,7 +3,7 @@
 import numba
 import numpy as np
 import scipy.ndimage as ndi
-from matplotlib.pyplot as plt
+import matplotlib.pyplot as plt
 import matplotlib.cm as cm
 from matplotlib.colors import Normalize, LinearSegmentedColormap
 import matplotlib.colors as colors

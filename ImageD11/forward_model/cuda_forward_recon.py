@@ -780,7 +780,7 @@ class ForwardGt_match:
         if len(pos) != 3:
             raise ValueError("pos size mismatch: expected {}, got {}".format(3, len(pos)))
         if len(Us) != nr_U * 9:
-            raise ValueError("Us size mismatch: expected {}, got {}".format(nr_pos*9, len(Us)))
+            raise ValueError("Us size mismatch: expected {}, got {}".format(nr_U*9, len(Us)))
         if len(B) != 9:
             raise ValueError("B size mismatch: expected {}, got {}".format(9, len(B)))
         
@@ -2033,7 +2033,7 @@ def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsm
                     nnzs_end = end_dty*sparse_cuda_dict['nr_rot_per_dty']
                 else:
                     nnzs_start = start_dty*sparse_cuda_dict['nr_rot_per_dty']
-                    nnzs_end = nnzs.shape[0]
+                    nnzs_end = sparse_cuda_dict['nnzs'].shape[0]
                 nnzs_temp = sparse_cuda_dict['nnzs'][nnzs_start:nnzs_end]
                 nnzs_sum_temp = sparse_cuda_dict['nnzs_sum'][nnzs_start:nnzs_end]
                 dty_indices_temp = sparse_cuda_dict['dty_indices'][start_dty: end_dty] - sparse_cuda_dict['dty_indices'][start_dty]
@@ -2300,7 +2300,7 @@ def fwd_Gt_match_for_one_position(dset_file, phase_str, cf_strong, Us, pos = Non
             # Extract chunk
             U_chunk = Us[start_idx:end_idx, :]
             
-            output_Gt_chunk_temp = []
+            output_comp_chunk_temp = []
             print("i_cf, start_cf, end_cf:")
             for i_cf in range(nchunk_cfs):
                 # process each chunk of cfs
@@ -2311,15 +2311,15 @@ def fwd_Gt_match_for_one_position(dset_file, phase_str, cf_strong, Us, pos = Non
                 cf_gx_temp = cf_gx[cf_start:cf_end]
                 cf_gy_temp = cf_gy[cf_start:cf_end]
                 cf_gz_temp = cf_gz[cf_start:cf_end]
-                cf_sum_intensity_temp = cf_sum_intensity[rows_start:rows_end]
+                cf_sum_intensity_temp = cf_sum_intensity[cf_start:cf_end]
 
                 # update omega_indices
                 rot_angles_temp = np.arange(cf_omega_temp.min(), cf_omega_temp.max()+rot_step, rot_step)
                 nr_rot_temp = rot_angles_temp.shape[0]
                 omega_indices = [0,]
                 for rot_angle in rot_angles_temp:
-                    bin_start = rot_angle_temp-rot_step/2
-                    bin_end = rot_angle_temp+rot_step/2
+                    bin_start = rot_angle-rot_step/2
+                    bin_end = rot_angle+rot_step/2
                     start_idx = np.searchsorted(cf_omega_temp, bin_start, side='left')
                     end_idx = np.searchsorted(cf_omega_temp, bin_end, side='right') - 1
                     omega_indices.append(end_idx)
@@ -4162,9 +4162,7 @@ date""".format(
         else:
             fwd_recon_G(self.dset_file, self.phase_str, cf_4d_flag = self.cf_4d_flag, cf_strong_frac = self.cf_strong_frac, cf_strong_dstol = self.cf_strong_dstol,
                            tol_comps = self.tol_comps, tol_angles = self.tol_angles, dsmin = self.dsmin, dsmax = self.dsmax, y0 = self.y0,
-                           is_um_by_default = is_um_by_default, phase_id = self.phase_id, minComp = self.minComp, **self.args)
-
-
+                           is_um_by_default = self.is_um_by_default, phase_id = self.phase_id, minComp = self.minComp, **self.args)
 
 
 def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True, cf_strong_frac = 0.99, cf_strong_dstol = 0.004, hkl_tols = [0.01, 0.02, 0.03, 0.04], fracs = [0.9, 0.7],
@@ -4775,6 +4773,10 @@ if __name__ == "__main__":
                     if i==0:
                         phase_str = key
             print("Selected {} for calculation".format(phase_str))
+            if args.ds_min is None:
+                ds_min = args.ds_min
+            else:
+                ds_min = float(args.ds_min)
             if args.ds_max is None:
                 ds_max = args.ds_max
             else:
@@ -4793,7 +4795,7 @@ if __name__ == "__main__":
                 raise ValueError("chunk_size_for_recon (currently = {}) cannot be bigger than 1024".format(int(args.chunk_size_for_recon)))
             
             tol_comps = np.linspace(max([0.9, float(args.tol_comp)+0.05]), float(args.tol_comp), 3)
-            tol_angles = np.linspace(min([0.5, float(args.tol_angle)-0.05]), float(args.tol_angle), 3)    
+            tol_angles = np.linspace(min([0.5, float(args.tol_angle)-0.05]), float(args.tol_angle), 3)  
             # perform cuda calculation
             if int(args.method) == 0:
                 print("Generate a list of tol_comps: {}".format(tol_comps))

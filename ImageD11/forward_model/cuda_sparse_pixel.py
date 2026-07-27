@@ -635,7 +635,7 @@ def read_sparse_from_f2scan(ds, scan='1.1'):
             # for fscan, dty is not logged, only one scale value logged in instrument, happens for s3DXRD on tdxrd
             dty_group = 'instrument/positioners/{}'.format(ds.dtymotor)
             dty = hin[scan][dty_group][()]
-            dty = np.full_like(rot, dty)
+            dty = np.full_like(rots, dty)
     
     # prepare for intensity scaling
     orig_dtype = intensity_raw.dtype

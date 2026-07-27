@@ -2014,7 +2014,7 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
             output_comp_chunk = sum(arr[:, [5, 6, 7]] for arr in output_comp_chunk_temp)
 
             # get the flag for accpecting the indexing
-            condition = (output_comp_chunk[:, 5] != 0) & ((output_comp_chunk[:, 6] / output_comp_chunk[:, 5]) > output_comp_chunk[:, 3]) & (output_comp_chunk[:, 7] > output_comp_chunk[:, 4]*(1-intenisty_drop_off))
+            condition = (output_comp_chunk[:, 5] != 0) & ((output_comp_chunk[:, 6] / output_comp_chunk[:, 5]) > output_comp_chunk[:, 3]) & (output_comp_chunk[:, 7] > output_comp_chunk[:, 4]*(1-intensity_drop_off))
             output_comp_chunk[condition, 8] = 1
             output_comp_chunk[:,9] = output_comp_chunk_temp[-1][:,9]
 
