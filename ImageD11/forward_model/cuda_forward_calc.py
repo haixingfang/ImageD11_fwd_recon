@@ -641,13 +641,15 @@ def get_grainmap_file_from_ds(ds, phase_str, combined_map=False):
     if combined_map:
         combined_h5 = os.path.join(ds.analysispath, ds.sample + '_' + ds.dset + '_refined_tmap_combined.h5')
         if os.path.exists(combined_h5):
-           combined_h5_exist = True
-           grainmap_file = combined_h5
+            combined_h5_exist = True
+            grainmap_file = combined_h5
         else:
-           combined_h5_exist = False
-           grainmap_file = None
-           error_msg = ('{} does not exist; Exit ...'.format(combined_h5))
-           raise FileNotFoundError(error_msg)
+            combined_h5_exist = False
+            grainmap_file = None
+            error_msg = ('{} does not exist; Exit ...'.format(combined_h5))
+            # raise FileNotFoundError(error_msg)
+            raise ValueError(error_msg)
+            
     else:
         tmap_h5 = os.path.join(ds.analysispath, ds.sample + '_' + ds.dset + '_refined_tmap_' + phase_str + '.h5')
         if os.path.exists(tmap_h5):
@@ -657,7 +659,8 @@ def get_grainmap_file_from_ds(ds, phase_str, combined_map=False):
             tmap_h5_exist = False
             grainmap_file = None
             error_msg = ('{} does not exist; Exit ...'.format(tmap_h5))
-            raise FileNotFoundError(error_msg)
+            # raise FileNotFoundError(error_msg)
+            raise ValueError(error_msg)
     return grainmap_file
 
 

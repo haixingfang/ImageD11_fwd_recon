@@ -735,7 +735,7 @@ def formComplianceMV(crystal_system,s11=None,s12=None,s13=None,s14=None,s15=None
         unique = [s11,s12,s13,s14,s15,s16,s22,s23,s24,s25,s26,s33,s34,s35,s36,s44,s45,s46,s55,s56,s66]
         full = unique
     else:
-        print 'crystal system', crystal_system, 'not supported'
+        print('crystal system: {} not supported'.format(crystal_system))
         return
  
     assert None not in unique, 'Missing constant for %s' %crystal_system
