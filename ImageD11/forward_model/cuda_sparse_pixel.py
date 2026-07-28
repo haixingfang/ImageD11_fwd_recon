@@ -550,7 +550,7 @@ def read_sparse_from_all_scans(ds, chunk_size=50):
         cols_list.append(np.concatenate(chunk_data['cols'], dtype='uint16'))
         intensities_list.append(np.concatenate(chunk_data['intensities'], dtype='uint16'))
         nnzs_list.append(np.concatenate(chunk_data['nnzs'], dtype='int32'))
-        nnzs_sum_list.append(np.concatenate(chunk_data['nnzs_sum'], dtype='int64'))       
+        nnzs_sum_list.append(np.concatenate(chunk_data['nnzs_sum'], dtype='int64'))
         rots_list.append(np.concatenate(chunk_data['rots'], dtype='float32'))
         dtys_list.append(np.array(chunk_data['dtys'], dtype='float32'))
         del chunk_data
