@@ -187,7 +187,7 @@ __device__ void Forward_Gt(float const *U, float const *S, float const *B, float
                 if (konst < 1e-10f) continue;
 
                 // hit in the experimental rotation range
-                if (rot>=rot_angles[0] && rot<rot_angles[nr_rot-1]+rot_step/2 && tth_deg<tth_max){
+                if (rot>rot_angles[0]-rot_step/2 && rot<rot_angles[nr_rot-1]+rot_step/2 && tth_deg<tth_max){
                     // save outputs
                     if (count < nr_hkl*2) {
                         int output_index = count * 20;
@@ -400,7 +400,7 @@ __device__ void Forward_Gt_match(float const *pos, float const *U, float const *
                 pixel_det[0] = round(dety);
                 pixel_det[1] = round(detz);
                 // hit onto the detector
-                if (rot>=rot_angles[0] && rot<rot_angles[nr_rot-1]+rot_step/2 &&
+                if (rot>rot_angles[0]-rot_step/2 && rot<rot_angles[nr_rot-1]+rot_step/2 &&
                     pixel_det[0]>=1 && pixel_det[0]<=detysize && pixel_det[1]>=1 && pixel_det[1]<=detzsize &&
                     !(pixel_det[0]>=BeamStopY0 && pixel_det[0]<=BeamStopY1 && 
                         pixel_det[1]>=BeamStopZ0 && pixel_det[1]<=BeamStopZ1)){
@@ -410,7 +410,7 @@ __device__ void Forward_Gt_match(float const *pos, float const *U, float const *
                     Out[0] += 1; // Nr_simu
                     
                     // find rotation angle (i.e. projection) indices
-                    proj_ind_start = round((rot-rot_angles_temp[0])/rot_step);
+                    proj_ind_start = round((rot-rot_angles_temp[0]-rot_step/2)/rot_step);
                     if (proj_ind_start<N_extra){
                         proj_ind_start = N_extra;
                     }
@@ -1950,6 +1950,10 @@ def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsm
         rot_angles = ds.obincens
         rot_angles.sort()
         nr_rot = len(ds.obincens)
+    if 'rot_start_each_dty' in sparse_cuda_dict.keys():
+        rot_start_each_dty = sparse_cuda_dict['rot_start_each_dty']
+    else:
+        rot_start_each_dty = np.repeat(rot_angles[0], sparse_cuda_dict['dtys'].shape[0])
     nr_hkl = hkls.shape[0]
     nr_dty = sparse_cuda_dict['dtys'].shape[0]
     if is_um_by_default:
@@ -2053,12 +2057,12 @@ def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsm
                 if is_um_by_default:
                     cuda_fwd_comp.allocate_sparse_data(
                         hkls, hkls_sf, hkls_weight, dty_indices_temp, nnzs_sum_temp, cols_temp, rows_temp, intensities_temp,
-                        dtys_temp, rot_angles, RotDet, param
+                        dtys_temp, rot_angles, rot_start_each_dty, RotDet, param
                     )
                 else:
                     cuda_fwd_comp.allocate_sparse_data(
                         hkls, hkls_sf, hkls_weight, dty_indices_temp, nnzs_sum_temp, cols_temp, rows_temp, intensities_temp,
-                        dtys_temp*1000, rot_angles, RotDet, param
+                        dtys_temp*1000, rot_angles, rot_start_each_dty, RotDet, param
                     )
                 # Process chunk
                 output_comp_chunk_dty = cuda_fwd_comp.run(pos_chunk, U_chunk, S, B_chunk)
@@ -2085,12 +2089,12 @@ def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsm
         if is_um_by_default:
             cuda_fwd_comp.allocate_sparse_data(
                 hkls, hkls_sf, hkls_weight, sparse_cuda_dict['dty_indices'], sparse_cuda_dict['nnzs_sum'], sparse_cuda_dict['cols'],
-                sparse_cuda_dict['rows'], sparse_cuda_dict['intensities'], sparse_cuda_dict['dtys'], rot_angles, RotDet, param
+                sparse_cuda_dict['rows'], sparse_cuda_dict['intensities'], sparse_cuda_dict['dtys'], rot_angles, rot_start_each_dty, RotDet, param
             )
         else:
             cuda_fwd_comp.allocate_sparse_data(
                 hkls, hkls_sf, hkls_weight, sparse_cuda_dict['dty_indices'], sparse_cuda_dict['nnzs_sum'], sparse_cuda_dict['cols'],
-                sparse_cuda_dict['rows'], sparse_cuda_dict['intensities'], sparse_cuda_dict['dtys']*1000, rot_angles, RotDet, param
+                sparse_cuda_dict['rows'], sparse_cuda_dict['intensities'], sparse_cuda_dict['dtys']*1000, rot_angles, rot_start_each_dty, RotDet, param
             )
         # Process data in chunks with optional garbage collection
         # chunk_size = int(0.95*max_grid_dim/(nr_hkl*2*25)) # add a factor of 0.95 for safety
@@ -2774,7 +2778,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
               int_factor = 100.0, tol_pixel = 0.5, thres_comp_frac=0.2, SF_normalized=None, ds_tol = 0.005, thres_int = None, OR = None, dmins = None, minComp = 0.45,
               TrustComp = 0.95, chunk_size_for_recon = 512, intensity_drop_off = 0.99, Nr_to_select = 500, merge_flag = False, max_points_per_iter=500, min_misori = 3.0,
               OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan=False,
-              twin_recon=False, plot_flag = False, niter_for_last_run = 1, verbose=0):
+              twin_recon=False, plot_flag = False, niter_for_last_run = 2, verbose=0):
     """
     Iteratively generate a list of seeding points for indexing and reconstructing
     calls cuda code in cuda_forward_comp.py

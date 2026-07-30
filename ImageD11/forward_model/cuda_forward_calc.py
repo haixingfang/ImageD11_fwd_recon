@@ -288,7 +288,7 @@ __device__ void ForwardCalc(float const *label_id, float const *pos, float const
                 pixel_det[1] = round(detz);
                 //printf("pixel_det = [%d %d]", pixel_det[0], pixel_det[1]);
                 // hit onto the detector
-                if (rot>=rot_angles[0] && rot<rot_angles[nr_rot-1]+rot_step/2 &&
+                if (rot>rot_angles[0]-rot_step/2 && rot<rot_angles[nr_rot-1]+rot_step/2 &&
                     pixel_det[0]>=1 && pixel_det[0]<=detysize && pixel_det[1]>=1 && pixel_det[1]<=detzsize &&
                     !(pixel_det[0]>=BeamStopY0 && pixel_det[0]<=BeamStopY1 && 
                         pixel_det[1]>=BeamStopZ0 && pixel_det[1]<=BeamStopZ1)){

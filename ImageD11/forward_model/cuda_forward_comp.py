@@ -182,14 +182,14 @@ __device__ void beam_attenuation(const float pos_lab[3], float Lsam2det, float d
 __device__ void ForwardComp(float const *pos, float const *U, float const *S, float const *B,
                           float const *hkl, float const *hkls_sf, float const *hkls_weight, long long const *dty_indices, long long const *nnzs_sum,
                           unsigned short const *pixel_exp_y, unsigned short const *pixel_exp_z, unsigned short const *pixel_exp_int,
-                          float const *dty_positions, float const *rot_angles, float const *RotDet, int const nr_hkl,
+                          float const *dty_positions, float const *rot_angles, float const *rot_start_each_dty, float const *RotDet, int const nr_hkl,
                           int const nr_rot, int const nr_dty, float const y0, float const Lsam2det,
                           float const dety00, float const detz00, float const dety0, float const detz0,
                           float const Klen, float const pixelysize, float const pixelzsize,
                           int const detysize, int const detzsize, float const BeamStopY0,
                           float const BeamStopY1, float const BeamStopZ0, float const BeamStopZ1,
                           int const flip_lr_flag, int const flip_ud_flag, float const int_factor, float const Rmax, float tol_pixel,
-                          float dty_middle, float *Out)
+                          int f2scan, float *Out)
 {
     // temp parameters during computation
     float omega, Glen;
@@ -208,6 +208,11 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
     
     float dty, denom1, denom2;
     int dty_ind;
+    float dty_proj;
+    int dty_left, dty_right;
+    int dty_bins[2];
+    float w_dty_right, w_dty_left, current_dty_weight;
+    float dty_weights[2];
     // int proj_ind;
     
     // needed for computing intensity
@@ -272,7 +277,7 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                 Omega[4] = cos(omega);
                 // find dty values where the voxel is in the beam, see ImageD11.sinograms.geometry.dty_values_grain_in_beam_sincos
                 dty = y0 - pos[0] * Omega[3] - pos[1] * Omega[4];    // pos is the position in sample coordinate system
-                pos1_temp = pos[1] + dty - dty_middle/1000;          // pos is updated to be the sample position where the voxel is translated to be in the beam system
+                // pos1_temp = pos[1] + dty - dty_middle/1000;          // pos is updated to be the sample position where the voxel is translated to be in the beam system
                 
                 // SamposW is laboratory position
                 tmp[0]=S[0]*pos[0] + S[1]* pos[1] + S[2]* pos[2];
@@ -363,168 +368,192 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                 
                 // hit onto the detector
                 float int_exp = 0;
-                if (rot>=rot_angles[0] && rot<rot_angles[nr_rot-1]+rot_step/2 &&
+                if (rot>rot_angles[0]-rot_step/2 && rot<rot_angles[nr_rot-1]+rot_step/2 &&
                     pixel_det[0]>=1 && pixel_det[0]<=detysize && pixel_det[1]>=1 && pixel_det[1]<=detzsize &&
                     !(pixel_det[0]>=BeamStopY0 && pixel_det[0]<=BeamStopY1 && 
                         pixel_det[1]>=BeamStopZ0 && pixel_det[1]<=BeamStopZ1)){                   
                     
                     Out[0] += 1*hkls_weight[j]; // Nr_simu
-                    
+
                     // find dty indices
-                    dty_ind = round((dty*1000-dty_positions[0])/dty_step);
-                    if (dty_ind<0){
-                        dty_ind = 0;
-                    }
-                    if (dty_ind>nr_dty-1){
-                        dty_ind = nr_dty-1;
-                    }
-                    // find rotation angle (i.e. projection) indices
-                    float proj = (rot - rot_angles[0]) / rot_step;
-                    int proj_left  = (int)floorf(proj);
-                    int proj_right = proj_left + 1;
-                    
-                    // --- clamp indices ---
-                    if (proj_left < 0) proj_left = 0;
-                    if (proj_left > nr_rot-1) proj_left = nr_rot-1;
-                    
-                    if (proj_right < 0) proj_right = 0;
-                    if (proj_right > nr_rot-1) proj_right = nr_rot-1;
-                    
-                    // --- weights (linear interpolation) ---
-                    float w_right = proj - proj_left;
-                    float w_left  = 1.0f - w_right;
-                    
+                    if (f2scan == 1)
+                        dty_proj = (dty*1000 - dty_positions[0] + dty_step/2) / dty_step; // f2scan is continuously moving dty, so each dty is in the middle of a dty bin, it must shifted half step
+                    else
+                        dty_proj = (dty*1000 - dty_positions[0]) / dty_step;
+                    dty_left = (int)floorf(dty_proj);
+                    dty_right = dty_left + 1;
+        
+                    // clamp the indices
+                    if (dty_left < 0) dty_left = 0;
+                    if (dty_left > nr_dty-1) dty_left = nr_dty-1;
+        
+                    // weights
+                    w_dty_right = dty_proj - dty_left;
+                    w_dty_left = 1.0f - w_dty_right;
+        
                     // handle boundary case
-                    if (proj_left == proj_right) {
-                        w_left = 1.0f;
-                        w_right = 0.0f;
+                    if (dty_left == dty_right) {
+                        w_dty_left = 1.0f;
+                        w_dty_right = 0.0f;
                     }
+        
+                    // Now process both dty bins similar to rotation bins
+                    dty_bins[0] = dty_left;
+                    dty_bins[1] = dty_right;
+                    dty_weights[0] = w_dty_left;
+                    dty_weights[1] = w_dty_right;
+                    float total_weight = 0;
+                    for (int dty_bin_idx = 0; dty_bin_idx < 2; dty_bin_idx++) {
+                        dty_ind = dty_bins[dty_bin_idx];
+                        current_dty_weight = dty_weights[dty_bin_idx];
+                        
+                        // Skip if weight is too small (optimization)
+                        if (current_dty_weight < 1e-6f) continue;
+                    
+                        // find rotation angle (i.e. projection) indices
+                        // float proj = (rot - rot_angles[0]) / rot_step;
+                        // float proj = (rot - rot_angles[0] - rot_step/2) / rot_step; // the recorded angles are the middle position of the sweeped angular range, July 29th, 2026
+                        float proj = (rot - rot_start_each_dty[dty_ind] - rot_step/2) / rot_step; // the recorded angles are the middle position of the sweeped angular range, July 29th, 2026
+                        int proj_left  = (int)floorf(proj);
+                        int proj_right = proj_left + 1;
+                        
+                        // --- clamp indices ---
+                        if (proj_left < 0) proj_left = 0;
+                        if (proj_left > nr_rot-1) proj_left = nr_rot-1;
+                        
+                        if (proj_right < 0) proj_right = 0;
+                        if (proj_right > nr_rot-1) proj_right = nr_rot-1;
+                        
+                        // --- weights (linear interpolation) ---
+                        float w_right = proj - proj_left;
+                        float w_left  = 1.0f - w_right;
+                        
+                        // handle boundary case
+                        if (proj_left == proj_right) {
+                            w_left = 1.0f;
+                            w_right = 0.0f;
+                        }
 
-                    // left bin
-                    long StartInd_left = dty_indices[dty_ind] + nnzs_sum[dty_ind*nr_rot + proj_left];
-                    long EndInd_left;
-                    if (proj_left < nr_rot-1){
-                        EndInd_left = dty_indices[dty_ind] + nnzs_sum[dty_ind*nr_rot + proj_left + 1];
-                    }
-                    else {
-                        if (dty_ind < nr_dty-1){
-                            EndInd_left = dty_indices[dty_ind+1];
+                        // left bin
+                        long StartInd_left = dty_indices[dty_ind] + nnzs_sum[dty_ind*nr_rot + proj_left];
+                        long EndInd_left;
+                        if (proj_left < nr_rot-1){
+                            EndInd_left = dty_indices[dty_ind] + nnzs_sum[dty_ind*nr_rot + proj_left + 1];
                         }
                         else {
-                            EndInd_left = StartInd_left;
+                            if (dty_ind < nr_dty-1){
+                                EndInd_left = dty_indices[dty_ind+1];
+                            }
+                            else {
+                                EndInd_left = StartInd_left;
+                            }
                         }
-                    }
 
-                    // right bin
-                    long StartInd_right = dty_indices[dty_ind] + nnzs_sum[dty_ind*nr_rot + proj_right];
-                    long EndInd_right;
-                    if (proj_right < nr_rot-1){
-                        EndInd_right = dty_indices[dty_ind] + nnzs_sum[dty_ind*nr_rot + proj_right + 1];
-                    }
-                    else {
-                        if (dty_ind < nr_dty-1){
-                            EndInd_right = dty_indices[dty_ind+1];
+                        // right bin
+                        long StartInd_right = dty_indices[dty_ind] + nnzs_sum[dty_ind*nr_rot + proj_right];
+                        long EndInd_right;
+                        if (proj_right < nr_rot-1){
+                            EndInd_right = dty_indices[dty_ind] + nnzs_sum[dty_ind*nr_rot + proj_right + 1];
                         }
                         else {
-                            EndInd_right = StartInd_right;
+                            if (dty_ind < nr_dty-1){
+                                EndInd_right = dty_indices[dty_ind+1];
+                            }
+                            else {
+                                EndInd_right = StartInd_right;
+                            }
                         }
-                    }
-                    // Matching in BOTH rotation space and detector space
-                    // Now calculate weighted contribution by distance to the calculated position for both left and right projection
-                    // signal(rot)=wleft*signal(rotleft) + wright*signal(rotright)
-                    // for each left and right bin, we use distance to the computed position as weight
-                    // w(d)=exp(−d2/2σ^2), where d is the distance to the computed peak position and σ is the tol_pixel
-                    // kernel size = 2*σ
-                    // d = 0 => weight = 1
-                    // d = 0.5 => weight = 0.607
-                    // d = 1.0 => weight = 0.135
+                        // Matching in BOTH rotation space and detector space
+                        // Now calculate weighted contribution by distance to the calculated position for both left and right projection
+                        // signal(rot)=wleft*signal(rotleft) + wright*signal(rotright)
+                        // for each left and right bin, we use distance to the computed position as weight
+                        // w(d)=exp(−d2/2σ^2), where d is the distance to the computed peak position and σ is the tol_pixel
+                        // kernel size = 2*σ
+                        // d = 0 => weight = 1
+                        // d = 0.5 => weight = 0.607
+                        // d = 1.0 => weight = 0.135
 
-                    float dety_f = (float)dety;
-                    float detz_f = (float)detz;
-                    if (proj_left == proj_right) {
-                        // w_left = 1.0, w_right = 0.0
-                        float total_weight = 0;
-                        for (long long k = StartInd_left; k < EndInd_left; k++) {
-                            float exp_y = static_cast<float>(pixel_exp_y[k]);
-                            float exp_z = static_cast<float>(pixel_exp_z[k]);
-                            float diff_y = exp_y - dety_f;
-                            float diff_z = exp_z - detz_f;
-                            float dist2 = diff_y*diff_y + diff_z*diff_z;
-                            if (dist2 <= R2) {
-                                float weight = __expf(-dist2 * inv_2sigma2);
-                                total_weight += weight;
-                                int_sum[0] += (float)pixel_exp_int[k] * int_pred * weight;                 // int_exp_pred_sum, i.e. sum(int_exp*int_pred)
-                                int_sum[1] += (float)pixel_exp_int[k] * pixel_exp_int[k] * weight;         // int_exp_squared_sum, i.e. sum(int_exp**2)
-                                int_sum[2] += int_pred*int_pred * weight;                                  // int_pred_squared_sum, i.e. sum(int_pred**2)
-                                int_poisson += (float)pixel_exp_int[k] * weight * log(int_pred*weight) - int_pred*weight; // Poisson log-likelihood
-                                int_exp += (float)pixel_exp_int[k]*weight;
-                                // intensity penalty
-                                if (pixel_exp_int[k] < int_pred)
-                                    int_penalty_sum[0] += pixel_exp_int[k] * weight;
-                                else
-                                    int_penalty_sum[0] += int_pred * weight;
-                                int_penalty_sum[1] += pixel_exp_int[k] * weight;
-                                int_penalty_sum[2] += int_pred * weight;                                
+                        float dety_f = (float)dety;
+                        float detz_f = (float)detz;
+                        if (proj_left == proj_right) {
+                            // w_left = 1.0, w_right = 0.0
+                            for (long long k = StartInd_left; k < EndInd_left; k++) {
+                                float exp_y = static_cast<float>(pixel_exp_y[k]);
+                                float exp_z = static_cast<float>(pixel_exp_z[k]);
+                                float diff_y = exp_y - dety_f;
+                                float diff_z = exp_z - detz_f;
+                                float dist2 = diff_y*diff_y + diff_z*diff_z;
+                                if (dist2 <= R2) {
+                                    float weight = __expf(-dist2 * inv_2sigma2) * current_dty_weight;
+                                    total_weight += weight;
+                                    int_sum[0] += (float)pixel_exp_int[k] * int_pred * weight;                 // int_exp_pred_sum, i.e. sum(int_exp*int_pred)
+                                    int_sum[1] += (float)pixel_exp_int[k] * pixel_exp_int[k] * weight;         // int_exp_squared_sum, i.e. sum(int_exp**2)
+                                    int_sum[2] += int_pred*int_pred * weight;                                  // int_pred_squared_sum, i.e. sum(int_pred**2)
+                                    int_poisson += (float)pixel_exp_int[k] * weight * log(int_pred*weight) - int_pred*weight; // Poisson log-likelihood
+                                    int_exp += (float)pixel_exp_int[k]*weight;
+                                    // intensity penalty
+                                    if (pixel_exp_int[k] < int_pred)
+                                        int_penalty_sum[0] += pixel_exp_int[k] * weight;
+                                    else
+                                        int_penalty_sum[0] += int_pred * weight;
+                                    int_penalty_sum[1] += pixel_exp_int[k] * weight;
+                                    int_penalty_sum[2] += int_pred * weight;                                
+                                }
                             }
                         }
-                        if (total_weight > 1)
-                            Out[1] += 1*hkls_weight[j];              // equavalent to Nr_intersect
-                        else
-                            Out[1] += total_weight*hkls_weight[j];   // similar to Nr_intersect
-                    }
-                    else {
-                        float total_weight = 0;
-                        for (long long k = StartInd_left; k < EndInd_left; k++) {
-                            float exp_y = static_cast<float>(pixel_exp_y[k]);
-                            float exp_z = static_cast<float>(pixel_exp_z[k]);
-                            float diff_y = exp_y - dety_f;
-                            float diff_z = exp_z - detz_f;
-                            float dist2 = diff_y*diff_y + diff_z*diff_z;
-                            if (dist2 <= R2) {
-                                float weight = __expf(-dist2 * inv_2sigma2) * w_left;
-                                total_weight += weight;
-                                int_sum[0] += (float)pixel_exp_int[k] * int_pred * weight;                 // int_exp_pred_sum, i.e. sum(int_exp*int_pred)
-                                int_sum[1] += (float)pixel_exp_int[k] * pixel_exp_int[k] * weight;         // int_exp_squared_sum, i.e. sum(int_exp**2)
-                                int_sum[2] += int_pred*int_pred * weight;                                  // int_pred_squared_sum, i.e. sum(int_pred**2)
-                                int_poisson += (float)pixel_exp_int[k] * weight * log(int_pred*weight) - int_pred*weight; // Poisson log-likelihood
-                                int_exp += (float)pixel_exp_int[k]*weight;
-                                // intensity penalty
-                                if (pixel_exp_int[k] < int_pred)
-                                    int_penalty_sum[0] += pixel_exp_int[k] * weight;
-                                else
-                                    int_penalty_sum[0] += int_pred * weight;
-                                int_penalty_sum[1] += pixel_exp_int[k] * weight;
-                                int_penalty_sum[2] += int_pred * weight;
+                        else {
+                            for (long long k = StartInd_left; k < EndInd_left; k++) {
+                                float exp_y = static_cast<float>(pixel_exp_y[k]);
+                                float exp_z = static_cast<float>(pixel_exp_z[k]);
+                                float diff_y = exp_y - dety_f;
+                                float diff_z = exp_z - detz_f;
+                                float dist2 = diff_y*diff_y + diff_z*diff_z;
+                                if (dist2 <= R2) {
+                                    float weight = __expf(-dist2 * inv_2sigma2) * w_left * current_dty_weight;
+                                    total_weight += weight;
+                                    int_sum[0] += (float)pixel_exp_int[k] * int_pred * weight;                 // int_exp_pred_sum, i.e. sum(int_exp*int_pred)
+                                    int_sum[1] += (float)pixel_exp_int[k] * pixel_exp_int[k] * weight;         // int_exp_squared_sum, i.e. sum(int_exp**2)
+                                    int_sum[2] += int_pred*int_pred * weight;                                  // int_pred_squared_sum, i.e. sum(int_pred**2)
+                                    int_poisson += (float)pixel_exp_int[k] * weight * log(int_pred*weight) - int_pred*weight; // Poisson log-likelihood
+                                    int_exp += (float)pixel_exp_int[k]*weight;
+                                    // intensity penalty
+                                    if (pixel_exp_int[k] < int_pred)
+                                        int_penalty_sum[0] += pixel_exp_int[k] * weight;
+                                    else
+                                        int_penalty_sum[0] += int_pred * weight;
+                                    int_penalty_sum[1] += pixel_exp_int[k] * weight;
+                                    int_penalty_sum[2] += int_pred * weight;
+                                }
+                            }
+                            for (long long k = StartInd_right; k < EndInd_right; k++) {
+                                float exp_y = static_cast<float>(pixel_exp_y[k]);
+                                float exp_z = static_cast<float>(pixel_exp_z[k]);
+                                float diff_y = exp_y - dety_f;
+                                float diff_z = exp_z - detz_f;
+                                float dist2 = diff_y*diff_y + diff_z*diff_z;
+                                if (dist2 <= R2) {
+                                    float weight = __expf(-dist2 * inv_2sigma2) * w_right * current_dty_weight;
+                                    total_weight += weight;
+                                    int_sum[0] += (float)pixel_exp_int[k] * int_pred * weight;                 // int_exp_pred_sum, i.e. sum(int_exp*int_pred)
+                                    int_sum[1] += (float)pixel_exp_int[k] * pixel_exp_int[k] * weight;         // int_exp_squared_sum, i.e. sum(int_exp**2)
+                                    int_sum[2] += int_pred*int_pred * weight;                                  // int_pred_squared_sum, i.e. sum(int_pred**2)
+                                    int_poisson += (float)pixel_exp_int[k] * weight * log(int_pred*weight) - int_pred*weight; // Poisson log-likelihood
+                                    int_exp += (float)pixel_exp_int[k]*weight;
+                                    // intensity penalty
+                                    if (pixel_exp_int[k] < int_pred)
+                                        int_penalty_sum[0] += pixel_exp_int[k] * weight;
+                                    else
+                                        int_penalty_sum[0] += int_pred * weight;
+                                    int_penalty_sum[1] += pixel_exp_int[k] * weight;
+                                    int_penalty_sum[2] += int_pred * weight;
+                                }
                             }
                         }
-                        for (long long k = StartInd_right; k < EndInd_right; k++) {
-                            float exp_y = static_cast<float>(pixel_exp_y[k]);
-                            float exp_z = static_cast<float>(pixel_exp_z[k]);
-                            float diff_y = exp_y - dety_f;
-                            float diff_z = exp_z - detz_f;
-                            float dist2 = diff_y*diff_y + diff_z*diff_z;
-                            if (dist2 <= R2) {
-                                float weight = __expf(-dist2 * inv_2sigma2) * w_right;
-                                total_weight += weight;
-                                int_sum[0] += (float)pixel_exp_int[k] * int_pred * weight;                 // int_exp_pred_sum, i.e. sum(int_exp*int_pred)
-                                int_sum[1] += (float)pixel_exp_int[k] * pixel_exp_int[k] * weight;         // int_exp_squared_sum, i.e. sum(int_exp**2)
-                                int_sum[2] += int_pred*int_pred * weight;                                  // int_pred_squared_sum, i.e. sum(int_pred**2)
-                                int_poisson += (float)pixel_exp_int[k] * weight * log(int_pred*weight) - int_pred*weight; // Poisson log-likelihood
-                                int_exp += (float)pixel_exp_int[k]*weight;
-                                // intensity penalty
-                                if (pixel_exp_int[k] < int_pred)
-                                    int_penalty_sum[0] += pixel_exp_int[k] * weight;
-                                else
-                                    int_penalty_sum[0] += int_pred * weight;
-                                int_penalty_sum[1] += pixel_exp_int[k] * weight;
-                                int_penalty_sum[2] += int_pred * weight;
-                            }
-                        }
-                        if (total_weight > 1)
-                            Out[1] += 1*hkls_weight[j];              // equavalent to Nr_intersect
-                        else
-                            Out[1] += total_weight*hkls_weight[j];   // similar to Nr_intersect
-                    }
+                    } // end dty bins loop
+                    if (total_weight > 1)
+                        Out[1] += 1*hkls_weight[j];              // equavalent to Nr_intersect
+                    else
+                        Out[1] += total_weight*hkls_weight[j];   // similar to Nr_intersect
                 } // end for expected pixels on the detector
                 else {
                   // add the intensity penalty term
@@ -571,6 +600,7 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                    unsigned short const * __restrict__ pixel_exp_int,
                    float const * __restrict__ dty_positions,
                    float const * __restrict__ rot_angles,
+                   float const * __restrict__ rot_start_each_dty,
                    float const * __restrict__ RotDet,
                    float const * __restrict__ param,             // 24 parameters
                    float* __restrict__ Output,                   // Output for each position [nr_pos * 4]
@@ -601,7 +631,7 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
         const int flip_ud_flag = (int)param[20];
         const int nr_dty = (int)param[21];
         const float tol_pixel = param[22];
-        const float dty_middle = param[23];
+        const int f2scan = param[23];
 
         // temp parameters during computation
         float pos[3];
@@ -625,10 +655,10 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
 
             // Call ForwardComp with pre-allocated output section
             ForwardComp(pos, U, S, B, hkl, hkls_sf, hkls_weight, dty_indices, nnzs_sum, pixel_exp_y, pixel_exp_z, pixel_exp_int,
-                        dty_positions, rot_angles, RotDet, nr_hkl, nr_rot, nr_dty, y0, Lsam2det,
+                        dty_positions, rot_angles, rot_start_each_dty, RotDet, nr_hkl, nr_rot, nr_dty, y0, Lsam2det,
                         dety00, detz00, dety0, detz0, Klen, pixelysize, pixelzsize, detysize, detzsize,
                         BeamStopY0, BeamStopY1, BeamStopZ0, BeamStopZ1, flip_lr_flag, flip_ud_flag, int_factor,
-                        Rmax, tol_pixel, dty_middle, position_output);
+                        Rmax, tol_pixel, f2scan, position_output);
         } // end loop for all the UB associated with all the positions
 }
 
@@ -674,6 +704,7 @@ __global__ void forward_voxel_kernel(
     const unsigned short* __restrict__ pixel_exp_int,
     const float* __restrict__ dty_positions,
     const float* __restrict__ rot_angles,
+    const float* __restrict__ rot_start_each_dty,
     const float* __restrict__ RotDet,
     const float* __restrict__ param,
     float* __restrict__ Output,
@@ -728,7 +759,7 @@ __global__ void forward_voxel_kernel(
             pos, U, S, B, hkl, hkls_sf, hkls_weight,
             dty_indices, nnzs_sum,
             pixel_exp_y, pixel_exp_z, pixel_exp_int,
-            dty_positions, rot_angles, RotDet,
+            dty_positions, rot_angles, rot_start_each_dty, RotDet,
             (int)param[2], (int)param[1], (int)param[21],
             param[16], param[3],
             param[4], param[5], param[6], param[7],
@@ -863,7 +894,7 @@ class ForwardComp:
         self.sparse_data_allocated = False
     
     def allocate_sparse_data(self, hkl, hkls_sf, hkls_weight, dty_indices, nnzs_sum, pixel_exp_y, pixel_exp_z, pixel_exp_int,
-                            dty_positions, rot_angles, RotDet, param):
+                            dty_positions, rot_angles, rot_start_each_dty, RotDet, param):
         """
         Allocate sparse data on GPU once - this data is reused for all chunks
         It is required as pixel_exp_y, pixel_exp_z, pixel_exp_int is memory consuming !
@@ -882,6 +913,7 @@ class ForwardComp:
         self.pixel_exp_int = np.ascontiguousarray(pixel_exp_int.astype(np.uint16).flatten())
         self.dty_positions = np.ascontiguousarray(dty_positions.astype(np.float32).flatten())
         self.rot_angles = np.ascontiguousarray(rot_angles.astype(np.float32))
+        self.rot_start_each_dty = np.ascontiguousarray(rot_start_each_dty.astype(np.float32))
         self.RotDet = np.ascontiguousarray(RotDet.astype(np.float32).flatten())
         self.param = np.ascontiguousarray(param.astype(np.float32))
         
@@ -896,6 +928,7 @@ class ForwardComp:
         self.d_pixel_exp_int = cuda.mem_alloc(self.pixel_exp_int.nbytes)
         self.d_dty_positions = cuda.mem_alloc(self.dty_positions.nbytes)
         self.d_rot_angles = cuda.mem_alloc(self.rot_angles.nbytes)
+        self.d_rot_start_each_dty = cuda.mem_alloc(self.rot_start_each_dty.nbytes)
         self.d_RotDet = cuda.mem_alloc(self.RotDet.nbytes)
         self.d_param = cuda.mem_alloc(self.param.nbytes)
         
@@ -910,6 +943,7 @@ class ForwardComp:
         cuda.memcpy_htod(self.d_pixel_exp_int, self.pixel_exp_int)
         cuda.memcpy_htod(self.d_dty_positions, self.dty_positions)
         cuda.memcpy_htod(self.d_rot_angles, self.rot_angles)
+        cuda.memcpy_htod(self.d_rot_start_each_dty, self.rot_start_each_dty)
         cuda.memcpy_htod(self.d_RotDet, self.RotDet)
         cuda.memcpy_htod(self.d_param, self.param)
         
@@ -917,7 +951,7 @@ class ForwardComp:
         self.allocated_memory.extend([
             self.d_hkl, self.d_hkls_sf, self.d_hkls_weight, self.d_dty_indices, self.d_nnzs_sum,
             self.d_pixel_exp_y, self.d_pixel_exp_z, self.d_pixel_exp_int,
-            self.d_dty_positions, self.d_rot_angles, self.d_RotDet, self.d_param
+            self.d_dty_positions, self.d_rot_angles, self.d_rot_start_each_dty, self.d_RotDet, self.d_param
         ])
         
         self.sparse_data_allocated = True
@@ -988,7 +1022,7 @@ class ForwardComp:
         self.kernel(
             d_pos, d_Us, d_S, d_Bs, self.d_hkl, self.d_hkls_sf, self.d_hkls_weight,
             self.d_dty_indices, self.d_nnzs_sum, self.d_pixel_exp_y, self.d_pixel_exp_z, self.d_pixel_exp_int,
-            self.d_dty_positions, self.d_rot_angles, self.d_RotDet, self.d_param,
+            self.d_dty_positions, self.d_rot_angles, self.d_rot_start_each_dty, self.d_RotDet, self.d_param,
             d_output, np.int32(nr_pos),
             block=(threads_per_block, 1, 1),
             grid=(blocks_per_grid, 1)
@@ -1091,7 +1125,7 @@ class ForwardComp:
             d_voxel_list, d_Us, d_S, d_Bs, self.d_hkl, self.d_hkls_sf, self.d_hkls_weight,
             self.d_dty_indices, self.d_nnzs_sum,
             self.d_pixel_exp_y, self.d_pixel_exp_z, self.d_pixel_exp_int,
-            self.d_dty_positions, self.d_rot_angles, self.d_RotDet, self.d_param,
+            self.d_dty_positions, self.d_rot_angles, self.d_rot_start_each_dty, self.d_RotDet, self.d_param,
             d_output, np.int32(nr_voxel), np.int32(nr_Us),
             block=(block_size, 1, 1),
             grid=(grid_size, 1)
@@ -1544,6 +1578,10 @@ def ds_fwd_comp(dset_file, phase_str, grainmap_file = None, dsmax = None, ds_tol
         rot_angles = ds.obincens
         rot_angles.sort()
         nr_rot = len(ds.obincens)
+    if 'rot_start_each_dty' in sparse_cuda_dict.keys():
+        rot_start_each_dty = sparse_cuda_dict['rot_start_each_dty']
+    else:
+        rot_start_each_dty = np.repeat(rot_angles[0], sparse_cuda_dict['dtys'].shape[0])
     nr_hkl = hkls.shape[0]
     nr_dty = sparse_cuda_dict['dtys'].shape[0]
     if is_um_by_default:
@@ -1638,14 +1676,14 @@ def ds_fwd_comp(dset_file, phase_str, grainmap_file = None, dsmax = None, ds_tol
                 nr_dty = dtys_temp.shape[0]
                 param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
                          p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
-                         p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, nr_dty, tol_pixel, dty_middle]
+                         p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, nr_dty, tol_pixel, int(f2scan)]
                 param = np.asarray(param, dtype='float')
             
                 # Initialize CUDA calculator and allocate sparse data once
                 cuda_fwd_comp = ForwardComp()
                 cuda_fwd_comp.allocate_sparse_data(
                     hkls, hkls_sf, hkls_weight, dty_indices_temp, nnzs_sum_temp, cols_temp, rows_temp, intensities_temp,
-                    dtys_temp, rot_angles, RotDet, param
+                    dtys_temp, rot_angles, rot_start_each_dty, RotDet, param
                 )
                 # Process chunk
                 output_comp_chunk_dty = cuda_fwd_comp.run(pos_chunk, U_chunk, S, B_chunk)
@@ -1665,20 +1703,20 @@ def ds_fwd_comp(dset_file, phase_str, grainmap_file = None, dsmax = None, ds_tol
         # it is also runnable by the chunking but decide to separate the code for readability
         param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
                  p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
-                 p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, nr_dty, tol_pixel, dty_middle]
+                 p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, nr_dty, tol_pixel, int(f2scan)]
         param = np.asarray(param, dtype='float')
         # Initialize CUDA calculator and allocate sparse data once
         cuda_fwd_comp = ForwardComp()
         if is_um_by_default:
             cuda_fwd_comp.allocate_sparse_data(
                 hkls, hkls_sf, hkls_weight, sparse_cuda_dict['dty_indices'], sparse_cuda_dict['nnzs_sum'], sparse_cuda_dict['cols'],
-                sparse_cuda_dict['rows'], sparse_cuda_dict['intensities'], sparse_cuda_dict['dtys'], rot_angles, RotDet, param
+                sparse_cuda_dict['rows'], sparse_cuda_dict['intensities'], sparse_cuda_dict['dtys'], rot_angles, rot_start_each_dty, RotDet, param
             )
         else:
             print("run this with dtys as mm")
             cuda_fwd_comp.allocate_sparse_data(
                 hkls, hkls_sf, hkls_weight, sparse_cuda_dict['dty_indices'], sparse_cuda_dict['nnzs_sum'], sparse_cuda_dict['cols'],
-                sparse_cuda_dict['rows'], sparse_cuda_dict['intensities'], sparse_cuda_dict['dtys']*1000, rot_angles, RotDet, param
+                sparse_cuda_dict['rows'], sparse_cuda_dict['intensities'], sparse_cuda_dict['dtys']*1000, rot_angles, rot_start_each_dty, RotDet, param
             )
 
         # Process data in chunks with optional garbage collection
@@ -1900,6 +1938,10 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
         rot_angles = ds.obincens
         rot_angles.sort()
         nr_rot = len(ds.obincens)
+    if 'rot_start_each_dty' in sparse_cuda_dict.keys():
+        rot_start_each_dty = sparse_cuda_dict['rot_start_each_dty']
+    else:
+        rot_start_each_dty = np.repeat(rot_angles[0], sparse_cuda_dict['dtys'].shape[0])        
     nr_hkl = hkls.shape[0]
     nr_dty = sparse_cuda_dict['dtys'].shape[0]
     if is_um_by_default:
@@ -1993,14 +2035,14 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
                 param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
                          p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
                          p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, nr_dty, tol_pixel,
-                         dims[0], dims[1], dims[2], voxel_size, intensity_drop_off, dty_middle]
+                         dims[0], dims[1], dims[2], voxel_size, intensity_drop_off, int(f2scan)]
                 param = np.asarray(param, dtype='float')
             
                 # Initialize CUDA calculator and allocate sparse data once
                 cuda_fwd_comp = ForwardComp()
                 cuda_fwd_comp.allocate_sparse_data(
                     hkls, hkls_sf, hkls_weight, dty_indices_temp, nnzs_sum_temp, cols_temp, rows_temp, intensities_temp,
-                    dtys_temp, rot_angles, RotDet, param
+                    dtys_temp, rot_angles, rot_start_each_dty, RotDet, param
                 )
                 # Process chunk
                 output_comp_chunk_dty = cuda_fwd_comp.run_fwd_voxel(voxel_list_chunk, Us, S, Bs)
@@ -2026,19 +2068,19 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
         param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
                  p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
                  p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, nr_dty, tol_pixel,
-                 dims[0], dims[1], dims[2], voxel_size, intensity_drop_off, dty_middle]
+                 dims[0], dims[1], dims[2], voxel_size, intensity_drop_off, int(f2scan)]
         param = np.asarray(param, dtype='float')
         # Initialize CUDA calculator and allocate sparse data once
         cuda_fwd_comp = ForwardComp()
         if is_um_by_default:
             cuda_fwd_comp.allocate_sparse_data(
                 hkls, hkls_sf, hkls_weight, sparse_cuda_dict['dty_indices'], sparse_cuda_dict['nnzs_sum'], sparse_cuda_dict['cols'],
-                sparse_cuda_dict['rows'], sparse_cuda_dict['intensities'], sparse_cuda_dict['dtys'], rot_angles, RotDet, param
+                sparse_cuda_dict['rows'], sparse_cuda_dict['intensities'], sparse_cuda_dict['dtys'], rot_angles, rot_start_each_dty, RotDet, param
             )
         else:
             cuda_fwd_comp.allocate_sparse_data(
                 hkls, hkls_sf, hkls_weight, sparse_cuda_dict['dty_indices'], sparse_cuda_dict['nnzs_sum'], sparse_cuda_dict['cols'],
-                sparse_cuda_dict['rows'], sparse_cuda_dict['intensities'], sparse_cuda_dict['dtys']*1000, rot_angles, RotDet, param
+                sparse_cuda_dict['rows'], sparse_cuda_dict['intensities'], sparse_cuda_dict['dtys']*1000, rot_angles, rot_start_each_dty, RotDet, param
             )
 
         # Process data in chunks with optional garbage collection

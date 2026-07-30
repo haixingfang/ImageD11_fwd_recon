@@ -519,6 +519,8 @@ def read_sparse_from_all_scans(ds, chunk_size=50):
     rows_list, cols_list, intensities_list = [], [], []
     nnzs_list, nnzs_sum_list, rots_list = [], [], []
     dtys_list = []
+    dty_positions_list = []
+    rot_start_each_dty_list = []
     
     total_scans = len(ds.scans)
     print("Got {} scans; it might take some time (tested 56.1 s for 3.17 billions of non-zero pixels with 1181 scans) to read and convert the sparse pixels to cuda compatible peaks ...".format(total_scans))
@@ -531,7 +533,8 @@ def read_sparse_from_all_scans(ds, chunk_size=50):
         chunk_scans = ds.scans[chunk_start:chunk_end]
         
         chunk_data = {'rows': [], 'cols': [], 'intensities': [],
-                     'nnzs': [], 'nnzs_sum': [], 'rots': [], 'dtys': []}
+                     'nnzs': [], 'nnzs_sum': [], 'rots': [], 'dtys': [],
+                      'dty_positions': [], 'rot_start_each_dty': []}
         for i, scan in enumerate(chunk_scans):
             row, col, intensity, nnz, nnz_sum, dty, rot = read_sparse_from_one_scan(ds, scan, scale_factors[chunk_start+i])
             chunk_data['rows'].append(row)
@@ -541,6 +544,8 @@ def read_sparse_from_all_scans(ds, chunk_size=50):
             chunk_data['nnzs_sum'].append(nnz_sum)
             chunk_data['rots'].append(rot)
             chunk_data['dtys'].append(np.mean(dty))
+            chunk_data['dty_positions'].append(dty)
+            chunk_data['rot_start_each_dty'].append(rot[0])
             # update indices
             dty_indices.append(StartIndex_dty)
             StartIndex_dty = StartIndex_dty + nnz_sum[-1]
@@ -553,6 +558,8 @@ def read_sparse_from_all_scans(ds, chunk_size=50):
         nnzs_sum_list.append(np.concatenate(chunk_data['nnzs_sum'], dtype='int64'))
         rots_list.append(np.concatenate(chunk_data['rots'], dtype='float32'))
         dtys_list.append(np.array(chunk_data['dtys'], dtype='float32'))
+        dty_positions_list.append(np.array(chunk_data['dty_positions'], dtype='float32'))
+        rot_start_each_dty_list.append(np.array(chunk_data['rot_start_each_dty'], dtype='float32'))
         del chunk_data
         gc.collect()
     
@@ -564,9 +571,12 @@ def read_sparse_from_all_scans(ds, chunk_size=50):
     nnzs_sum = np.concatenate(nnzs_sum_list, dtype='int64')
     rots = np.concatenate(rots_list, dtype='float32')
     dtys = np.concatenate(dtys_list, dtype='float32')
+    dty_positions = np.concatenate(dty_positions_list, dtype='float32')
+    rot_start_each_dty = np.concatenate(rot_start_each_dty_list, dtype='float32')
     dty_indices = np.asarray(dty_indices, dtype='int64')
-    print("Shapes of rows, cols, intensities, nnzs, nnzs_sum, dty_indices, dtys, rots:")
-    print(rows.shape, cols.shape, intensities.shape, nnzs.shape, nnzs_sum.shape, dty_indices.shape, dtys.shape, rots.shape)
+    print("Shapes of rows, cols, intensities, nnzs, nnzs_sum, dty_indices, dtys, dty_positions, rot_start_each_dty, rots:")
+    print(rows.shape, cols.shape, intensities.shape, nnzs.shape, nnzs_sum.shape, dty_indices.shape,
+          dtys.shape, dty_positions.shape, rot_start_each_dty.shape, rots.shape)
     print("Got {} billions of non-zero pixels".format(rows.shape[0]/1e9))
     nr_rot_per_dty = int(rots.shape[0]/dtys.shape[0])
     print("Number of rotations is {} per dty position.".format(nr_rot_per_dty))
@@ -579,9 +589,11 @@ def read_sparse_from_all_scans(ds, chunk_size=50):
     sparse_cuda_dict['nnzs_sum'] = nnzs_sum
     sparse_cuda_dict['dty_indices'] = dty_indices
     sparse_cuda_dict['dtys'] = dtys
+    sparse_cuda_dict['dty_positions'] = dty_positions
+    sparse_cuda_dict['rot_start_each_dty'] = rot_start_each_dty
     sparse_cuda_dict['rots'] = rots
     sparse_cuda_dict['nr_rot_per_dty'] = nr_rot_per_dty
-    del rows, cols, intensities, nnzs, nnzs_sum, dty_indices, dtys, rots, nr_rot_per_dty
+    del rows, cols, intensities, nnzs, nnzs_sum, dty_indices, dtys, dty_positions, rot_start_each_dty, rots, nr_rot_per_dty
     gc.collect()
     return sparse_cuda_dict
 
@@ -650,39 +662,70 @@ def read_sparse_from_f2scan(ds, scan='1.1'):
 
     dty_indices = np.zeros(len(ds.scans), dtype=np.int64)
     dtys = np.zeros(len(ds.scans), dtype=float)
+    rot_start_each_dty = np.zeros(len(ds.scans), dtype=float) # the starting rotation angle at each dty position, possibly varies for f2scan
     nnzs_sum = np.zeros_like(nnzs)
     
     for i in range(len(ds.scans)):
+        # if equal_nframes:
+        #     nnz_sum = np.cumsum(nnzs[i*nr_rot_per_dty:(i+1)*nr_rot_per_dty], dtype=np.int64)
+        #     dty_indices[i] = StartIndex_dty
+        
+        #     # get nnzs_sum
+        #     nnzs_sum[i*nr_rot_per_dty:(i+1)*nr_rot_per_dty] = nnz_sum
+        #     end_idx = StartIndex_dty + nnz_sum[-1]
+        
+        #     # normalize intensity
+        #     intensities[StartIndex_dty:end_idx] *= scale_factors[i]
+        
+        #     # average dty position
+        #     dtys[i] = np.mean(dty[i*nr_rot_per_dty:(i+1)*nr_rot_per_dty])
+
+        #     rot_start_each_dty[i] = rots[i*nr_rot_per_dty]
+        
+        #     StartIndex_dty = end_idx
+        # else:
+        #     nnz_sum = np.cumsum(nnzs[chunk_indices[i][0]:chunk_indices[i][1]], dtype=np.int64)
+        #     dty_indices[i] = StartIndex_dty
+        
+        #     # get nnzs_sum
+        #     nnzs_sum[chunk_indices[i][0]:chunk_indices[i][1]] = nnz_sum
+        #     end_idx = StartIndex_dty + nnz_sum[-1]
+        
+        #     # normalize intensity
+        #     intensities[StartIndex_dty:end_idx] *= scale_factors[i]
+        
+        #     # average dty position
+        #     dtys[i] = np.mean(dty[chunk_indices[i][0]:chunk_indices[i][1]])
+
+        #     rot_start_each_dty[i] = rots[chunk_indices[i][0]]
+            
+        #     StartIndex_dty = end_idx
+        
+        # new approach, I still follow the uniform grid, but rather shift rot_start_each_dty by 360 deg if it is overshooting
+        nnz_sum = np.cumsum(nnzs[i*nr_rot_per_dty:(i+1)*nr_rot_per_dty], dtype=np.int64)
+        dty_indices[i] = StartIndex_dty
+    
+        # get nnzs_sum
+        nnzs_sum[i*nr_rot_per_dty:(i+1)*nr_rot_per_dty] = nnz_sum
+        end_idx = StartIndex_dty + nnz_sum[-1]
+    
+        # normalize intensity
+        intensities[StartIndex_dty:end_idx] *= scale_factors[i]
+    
+        # average dty position
+        dtys[i] = np.mean(dty[i*nr_rot_per_dty:(i+1)*nr_rot_per_dty])
+        # shift rot_start_each_dty by 360 deg if it is overshooting
         if equal_nframes:
-            nnz_sum = np.cumsum(nnzs[i*nr_rot_per_dty:(i+1)*nr_rot_per_dty], dtype=np.int64)
-            dty_indices[i] = StartIndex_dty
-        
-            # get nnzs_sum
-            nnzs_sum[i*nr_rot_per_dty:(i+1)*nr_rot_per_dty] = nnz_sum
-            end_idx = StartIndex_dty + nnz_sum[-1]
-        
-            # normalize intensity
-            intensities[StartIndex_dty:end_idx] *= scale_factors[i]
-        
-            # average dty position
-            dtys[i] = np.mean(dty[i*nr_rot_per_dty:(i+1)*nr_rot_per_dty])
-        
-            StartIndex_dty = end_idx
+            rot_start_each_dty[i] = rots[i*nr_rot_per_dty]
         else:
-            nnz_sum = np.cumsum(nnzs[chunk_indices[i][0]:chunk_indices[i][1]], dtype=np.int64)
-            dty_indices[i] = StartIndex_dty
-        
-            # get nnzs_sum
-            nnzs_sum[chunk_indices[i][0]:chunk_indices[i][1]] = nnz_sum
-            end_idx = StartIndex_dty + nnz_sum[-1]
-        
-            # normalize intensity
-            intensities[StartIndex_dty:end_idx] *= scale_factors[i]
-        
-            # average dty position
-            dtys[i] = np.mean(dty[chunk_indices[i][0]:chunk_indices[i][1]])
-        
-            StartIndex_dty = end_idx
+            if np.abs(rots[0]-rots[i*nr_rot_per_dty]) <= 90:
+                rot_start_each_dty[i] = rots[i*nr_rot_per_dty]
+            elif rots[i*nr_rot_per_dty]-rots[0] > 90:
+                rot_start_each_dty[i] = rots[i*nr_rot_per_dty]-360
+            else:
+                rot_start_each_dty[i] = rots[i*nr_rot_per_dty]+360
+    
+        StartIndex_dty = end_idx
 
     print("Number of rotations is {} per dty position.".format(nr_rot_per_dty))
     # assemble to a dict
@@ -694,9 +737,11 @@ def read_sparse_from_f2scan(ds, scan='1.1'):
     sparse_cuda_dict['nnzs_sum'] = nnzs_sum
     sparse_cuda_dict['dty_indices'] = dty_indices
     sparse_cuda_dict['dtys'] = dtys
+    sparse_cuda_dict['dty_positions'] = dty
     sparse_cuda_dict['rots'] = rots
     sparse_cuda_dict['nr_rot_per_dty'] = nr_rot_per_dty
-    del rows, cols, intensities, nnzs, nnzs_sum, dty_indices, dtys, rots, nr_rot_per_dty
+    sparse_cuda_dict['rot_start_each_dty'] = rot_start_each_dty
+    del rows, cols, intensities, nnzs, nnzs_sum, dty_indices, dtys, rots, nr_rot_per_dty, rot_start_each_dty
     gc.collect()
     return sparse_cuda_dict
 
@@ -750,9 +795,10 @@ def write_sparse_cuda(h5name, sparse_cuda_dict):
             dtys (numpy array float32): dty motor positions      [um]
             rots (numpy array float32): rotation motor positions [deg]
             nr_rot_per_dty (int): number of rotation angles per dty
+            rot_start_each_dty (numpy array float32): starting rotation angle at each dty position [deg]
     """
-    key_list = ['rows', 'cols', 'intensities', 'nnzs', 'nnzs_sum', 'dty_indices', 'dtys', 'rots', 'nr_rot_per_dty', 'gxyz', 'ds', 'eta_deg', 'dty_positions', 'rot_angles']
-    data_types = ['uint16', 'uint16', 'uint16', 'int32', 'int64', 'int64', 'float32', 'float32', 'int32', 'float32', 'float32', 'float32', 'float32', 'float32']
+    key_list = ['rows', 'cols', 'intensities', 'nnzs', 'nnzs_sum', 'dty_indices', 'dtys', 'rots', 'nr_rot_per_dty', 'gxyz', 'ds', 'eta_deg', 'dty_positions', 'rot_start_each_dty', 'rot_angles']
+    data_types = ['uint16', 'uint16', 'uint16', 'int32', 'int64', 'int64', 'float32', 'float32', 'int32', 'float32', 'float32', 'float32', 'float32', 'float32', 'float32']
     with h5py.File(h5name, 'w') as hout:
         for (key, data_type) in zip(key_list, data_types):
             if key in sparse_cuda_dict and sparse_cuda_dict[key] is not None:
@@ -777,6 +823,7 @@ def read_sparse_cuda(h5name, verbose=1):
             dtys (numpy array float32): dty motor positions      [um]
             rots (numpy array float32): rotation motor positions [deg]
             nr_rot_per_dty (int): number of rotation angles per dty
+            rot_start_each_dty (numpy array float32): starting rotation angle at each dty position [deg]
     """
     sparse_cuda_dict = {}
     with h5py.File(h5name, 'r') as hin:
@@ -789,7 +836,7 @@ def read_sparse_cuda(h5name, verbose=1):
         sparse_cuda_dict['dtys'] = hin['dtys'][()]
         sparse_cuda_dict['rots'] = hin['rots'][()]
         sparse_cuda_dict['nr_rot_per_dty'] = hin['nr_rot_per_dty'][()]
-        for key in ['gxyz', 'ds', 'eta_deg', 'dty_positions', 'rot_angles']:
+        for key in ['gxyz', 'ds', 'eta_deg', 'dty_positions', 'rot_angles', 'rot_start_each_dty']:
             if key in hin:
                 sparse_cuda_dict[key] = hin[key][()]
     if verbose >= 2:
@@ -1116,7 +1163,7 @@ def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = Non
     if len(chunks_dty) > 1:
         nr_pixel_removed = np.zeros((len(chunks_dty)+1,1), dtype='int32')
     else:
-        nr_pixel_removed = np.array([0, 0], dtype='int32')
+        nr_pixel_removed = np.array([0, 0], dtype='int32')    
     for i, (start_dty, end_dty) in enumerate(chunks_dty):
         # pixel indices
         start_idx = sparse_cuda_dict['dty_indices'][start_dty].item()
@@ -1137,11 +1184,17 @@ def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = Non
         frame_idx = np.searchsorted(nnzs_global_cumsum, idxs, side='right') # find the frame indices
         dty_idx = frame_idx // nr_rot_per_dty
         rot_idx = frame_idx
-
-        if is_um_by_default:
-            dty_positions_chunk = sparse_cuda_dict['dtys'][dty_idx]/1000.0   # [mm]
+        if 'dty_positions' in sparse_cuda_dict.keys() and sparse_cuda_dict['dty_positions'].shape == sparse_cuda_dict['rots'].shape:
+            # take the real dty values, which are different from the mean value for f2scan. But the difference should be smaller than 0.5*dty step
+            if is_um_by_default:
+                dty_positions_chunk = sparse_cuda_dict['dty_positions'][frame_idx]/1000  # [mm]
+            else:
+                dty_positions_chunk = sparse_cuda_dict['dty_positions'][frame_idx]       # [mm]
         else:
-            dty_positions_chunk = sparse_cuda_dict['dtys'][dty_idx]          # [mm]
+            if is_um_by_default:
+                dty_positions_chunk = sparse_cuda_dict['dtys'][dty_idx]/1000.0   # [mm]
+            else:
+                dty_positions_chunk = sparse_cuda_dict['dtys'][dty_idx]          # [mm]
         rot_angles_chunk = sparse_cuda_dict['rots'][rot_idx]
         
         output_chunk = sp.run(pos, S, pixel_exp_y_chunk, pixel_exp_z_chunk, dty_positions_chunk, rot_angles_chunk, RotDet, param)
@@ -1157,6 +1210,7 @@ def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = Non
             sparse_cuda_dict_temp = {}
             for key in ['rows','cols','intensities']:
                 sparse_cuda_dict_temp[key] = sparse_cuda_dict[key][start_idx:end_idx]
+                
             sparse_cuda_dict_temp['nnzs'] = sparse_cuda_dict['nnzs'][start_dty*nr_rot_per_dty:end_dty*nr_rot_per_dty]
             sparse_cuda_dict_temp['nnzs_sum'] = sparse_cuda_dict['nnzs_sum'][start_dty*nr_rot_per_dty:end_dty*nr_rot_per_dty]
             sparse_cuda_dict_temp['dty_indices'] = sparse_cuda_dict['dty_indices'][dty_idx[0]: dty_idx[-1]+1] - start_idx # minus the starting pixel
@@ -1191,6 +1245,8 @@ def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = Non
     # concatenate once (much faster)
     sparse_cuda_dict_filtered = {key: np.concatenate(vals) for key, vals in tmp.items()}
     sparse_cuda_dict_filtered['nr_rot_per_dty'] = nr_rot_per_dty
+    if 'rot_start_each_dty' in sparse_cuda_dict.keys():
+        sparse_cuda_dict_filtered['rot_start_each_dty'] = sparse_cuda_dict['rot_start_each_dty']
     print("********************************* {} pixels are reduced to {} pixels now.".format(sparse_cuda_dict['rows'].shape[0], sparse_cuda_dict_filtered['rows'].shape[0]))
     if verbose >= 2:
         logging.info('Finished GPU calculation for all chunks...')
@@ -1314,8 +1370,11 @@ def filter_sparse_cuda_dict(sparse_cuda_dict, dsmin = None, dsmax = None, ds_tol
         sparse_cuda_dict_filtered['eta_deg'] = sparse_cuda_dict['eta_deg'][mask]
         sparse_cuda_dict_filtered['dty_positions'] = sparse_cuda_dict['dty_positions'][mask]
         sparse_cuda_dict_filtered['rot_angles'] = sparse_cuda_dict['rot_angles'][mask]
-        for key in ['dtys', 'rots', 'nr_rot_per_dty']:
-            sparse_cuda_dict_filtered[key] = sparse_cuda_dict[key]
+        for key in ['dtys', 'rots', 'nr_rot_per_dty', 'rot_start_each_dty']:
+            if key in sparse_cuda_dict.keys():
+                sparse_cuda_dict_filtered[key] = sparse_cuda_dict[key]
+            else:
+                print("{} does not exist in sparse_cuda_dict.keys()".format(key))
         if verbose >= 0:
             logging.info("Kept {} fraction of the original {} million sparse pixels.".format(sparse_cuda_dict_filtered['rows'].shape[0]/sparse_cuda_dict['rows'].shape[0],
                                                                          sparse_cuda_dict['rows'].shape[0]/1e6))
