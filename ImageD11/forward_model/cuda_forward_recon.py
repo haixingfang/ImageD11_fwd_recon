@@ -269,7 +269,7 @@ __device__ void Forward_Gt_match(float const *pos, float const *U, float const *
     // temp parameters during computation
     float omega, Glen;
     float Omega_sol[2];
-    float pos1_temp;
+    // float pos1_temp;
     float Omega[9]= {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     float tmp[3],tmp1[3],Gw[3], Gt[3];
     float theta, rot;
@@ -281,7 +281,7 @@ __device__ void Forward_Gt_match(float const *pos, float const *U, float const *
     const float rot_step = rot_angles[1]-rot_angles[0];
     
     float dty, denom1, denom2;
-    int proj_ind_start, proj_ind_end;
+    int proj_ind_start;
     
     // define int64 for indices
     long long StartInd, EndInd;
@@ -348,7 +348,7 @@ __device__ void Forward_Gt_match(float const *pos, float const *U, float const *
                 SamposW[1]=Omega[3]*tmp[0] + Omega[4]* tmp[1] + Omega[5]* tmp[2];
                 SamposW[2]=Omega[6]*tmp[0] + Omega[7]* tmp[1] + Omega[8]* tmp[2];
                 SamposW[1]+=(dty - y0);
-                pos1_temp = SamposW[1];
+                // pos1_temp = SamposW[1];
                 
                 Gt[0]=Omega[0]*Gw[0] + Omega[1]* Gw[1] + Omega[2]* Gw[2];
                 Gt[1]=Omega[3]*Gw[0] + Omega[4]* Gw[1] + Omega[5]* Gw[2];
@@ -414,16 +414,18 @@ __device__ void Forward_Gt_match(float const *pos, float const *U, float const *
                     if (proj_ind_start<N_extra){
                         proj_ind_start = N_extra;
                     }
-                    if (proj_ind_start>nr_rot_temp-2*N_extra){
-                        proj_ind_start = nr_rot_temp-2*N_extra-1;
+                    if (proj_ind_start>nr_rot_temp-N_extra){
+                        proj_ind_start = nr_rot_temp-N_extra-1;
                     }
-                    proj_ind_end = proj_ind_start + 2*N_extra;
                     
                     // find StartInd and EndInd to look for corresponding experimental peaks
                     StartInd = omega_indices[proj_ind_start-N_extra];
-                    EndInd = omega_indices[proj_ind_end+N_extra];
+                    EndInd = omega_indices[proj_ind_start+N_extra];
 
                     // linear search
+                    bool matched = false;
+                    long long best_match_index = -1;
+                    float best_ang = ang_threshold;
                     for (long long k = StartInd; k < EndInd; k++) {
                         float gx = static_cast<float>(cf_gx[k]);
                         float gy = static_cast<float>(cf_gy[k]);
@@ -433,14 +435,24 @@ __device__ void Forward_Gt_match(float const *pos, float const *U, float const *
 
                         // angle between the g vectors
                         ang = acos((Gw[0]*gx + Gw[1]*gy + Gw[2]*gz)/(Glen*K_exp_norm))*180/PI; // [deg]
-                        if (ang < ang_threshold){
-                            Out[1] += 1.0;                        // Nr_intersect
-                            Out[3] += (float)cf_sum_intensity[k]; // accumulated intensity
-                            Out[4] += ang;                        // accumulated angle difference [deg]
-                            break;
+                        if (ang < best_ang) {
+                            best_ang = ang;
+                            best_match_index = k;
+                            matched = true;
                         }
+                        // if (ang < ang_threshold){
+                        //    Out[1] += 1.0;                        // Nr_intersect
+                        //    Out[3] += (float)cf_sum_intensity[k]; // accumulated intensity
+                        //    Out[4] += ang;                        // accumulated angle difference [deg]
+                        //    break;
+                        // }
                     }
-                    
+                    // Update the outputs only once for this hkl and omega solution
+                    if (matched) {
+                        Out[1] += 1.0f;                                                    // Nr_intersect
+                        Out[3] += static_cast<float>(cf_sum_intensity[best_match_index]);  // accumulated intensity
+                        Out[4] += best_ang;                                                // accumulated angle difference [deg]
+                    }
                 } // end for expected pixels on the detector
             } // end if for valid or not of an omega solution
         } // end loop for all omega solutions
@@ -472,7 +484,7 @@ __device__ void Forward_Gt_match(float const *pos, float const *U, float const *
                    float const * __restrict__ RotDet,
                    float const * __restrict__ param,             // 22 parameters
                    float* __restrict__ Output,                   // Output for each position [nr_U * 5]
-                   int const nr_U)                          
+                   int const nr_U)                      
  {
         // get parameters from input arguments
         // const float Klen = 2*PI*param[0]/12.3984; // param[0] is X-ray energy in keV
@@ -2584,6 +2596,7 @@ def convert_DS2tensor_map(DS, ref_ucell, phase_id=0, voxel_size = 1.0, merge_fla
             DS = grainmaps.DS_merge_and_identify_grains(DS, FirstGrainID = 0, min_misori = min_misori, dis_tol = np.sqrt(3), crystal_system = crystal_system, count_max = 100)
             merged_done = True
             DS = grainmaps.DS_clean_small_grains(DS, min_vol = min_vol, FirstGrainID = 0, dis_tol = np.sqrt(3), min_misori = min_misori, crystal_system = crystal_system, connectivity = 2, verbose = 0)
+            DS = grainmaps.DS_merge_and_identify_grains(DS, FirstGrainID = 0, min_misori = min_misori, crystal_system=crystal_system)
         except KeyError as e:
             print("Key error: {}".format(e))
         except Exception as e:
@@ -2863,6 +2876,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
         Rmax = voxel_size/1000*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2 # sample radius [mm]
     else:
         Rmax = voxel_size*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2 # sample radius [mm]
+    print('Sample mask dimension is {}'.format(mask.shape))
 
     # automatically to load the last *DS.h5
     if DS is None:
@@ -2930,7 +2944,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
     # generate global OR
     if OR is None:
         OR = ori_discretize_mtex(ucell.spacegroup, plot_flag=False, verbose=verbose)
-    if verbose >= 2:
+    if verbose >= 0:
         logging.info("Number of global discretized orientations is {} for space group no. {}, crystal system of {}".format(OR['len'], ucell.spacegroup, crystal_system))
     
     # iterative reconstruction by decreasing the dmin to generate seeding points
@@ -2968,10 +2982,11 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
             print("I will randomly select {} seed points from {} original points to save computing time".format(max_points_per_iter, sxyz.shape[0]))
             idx = np.random.choice(sxyz.shape[0], max_points_per_iter, replace=False)
             sxyz = sxyz[idx, :]
+            pxy = pxy[idx, :]
         for (j, pos0) in enumerate(sxyz):
             # first computation of the completeness for the seeding point
             start_j = time.perf_counter()
-            logging.info("Iteractive reconstruction {}: testing position no. {} / {}, pos0 = {} mm ......".format(i+istart_to_save, j, sxyz.shape[0], pos0))
+            logging.info("Iteractive reconstruction {}: testing position no. {} / {}, pos0 = {} mm, indices = {} ......".format(i+istart_to_save, j, sxyz.shape[0], pos0, [0, pxy[j,:]]))
             fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR, pos0 = pos0,
                                                                            hkls_sf = hkls_sf, y0=y0, is_um_by_default=is_um_by_default,
                                                                            int_factor=int_factor, tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
@@ -3058,9 +3073,17 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                 end_idx = min((k + 1) * chunk_size_for_recon, nr_Us)
                 Us_test = OR_all_candidates['U'][start_idx:end_idx,:,:]
                 # print("**************************** iter {} *******************************".format(k))
+                if sparse_cuda_dict['rows'].shape[0] > 2e8 and mask.shape[1] > 500:
+                    target_nr_voxels = int(10000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 100*100 pixels
+                    half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
+                    voxel_mask = cuda_forward_calc.get_regional_voxel_mask(mask[np.newaxis, :, :], (0, int(pxy[j, 0]), int(pxy[j, 1])), (0, half_size, half_size))
+                    if verbose >= 0:
+                        logging.info("Use half_size of {} pixels to limit the regional indexing...".format(half_size))
+                else:
+                    voxel_mask = None
                 DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, sparse_cuda_dict=sparse_cuda_dict,
-                                                               hkls_sf = hkls_sf, y0 = y0, is_um_by_default = is_um_by_default,
-                                                               sample_mask_file = sample_mask_file, intensity_drop_off=intensity_drop_off, twin_recon=twin_recon, verbose=verbose)
+                                                               hkls_sf = hkls_sf, y0 = y0, is_um_by_default = is_um_by_default, sample_mask_file = sample_mask_file,
+                                                               voxel_mask = voxel_mask, intensity_drop_off=intensity_drop_off, twin_recon=twin_recon, verbose=verbose)
             end_j = time.perf_counter()
             if verbose >= 0:
                 ind_mask = np.where(DS['mask'])
@@ -3162,12 +3185,12 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
     
     # save the final output
     try:
-        tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=merge_flag, min_misori=min_misori, plot_flag=plot_flag)
-        # if not merge_flag:
-        #     try:
-        #         tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=True, min_misori=min_misori, plot_flag=plot_flag)
-        #     except Exception as e:
-        #         print("Failed to merge labels for DS: {}".format(e))
+        try:
+            tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=True, min_misori=min_misori, plot_flag=plot_flag)
+        except Exception as e:
+            print("Failed to merge labels for DS: {}, using unmerged labels instead !".format(e))
+            tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=False, min_misori=min_misori, plot_flag=plot_flag)
+        
         h5name_tensor_map = os.path.join(ds.analysispath, ds.dsname + '_fwd_tmap_' + phase_str + '.h5')
         h5name_DS = os.path.join(ds.analysispath, ds.dsname + '_fwd_DS.h5')
         
@@ -3357,12 +3380,13 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         print("I will randomly select {} seed points from {} original points to save computing time".format(max_points_per_iter, sxyz.shape[0]))
         idx = np.random.choice(sxyz.shape[0], max_points_per_iter, replace=False)
         sxyz = sxyz[idx, :]
+        pxy = pxy[idx, :]
 
     niter_no_improvement = 0 # number of no improvement during the reconstruction
     for (j, pos0) in enumerate(sxyz):
         # first computation of the completeness for the seeding point
         start_j = time.perf_counter()
-        logging.info("Testing position no. {} / {}, pos0 = {} mm ......".format(j, sxyz.shape[0], pos0))
+        logging.info("Testing position no. {} / {}, pos0 = {} mm, indices = {} ......".format(j, sxyz.shape[0], pos0, [0, pxy[j,:]]))
         fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR, pos0 = pos0, hkls_sf=hkls_sf,
                                                                        y0=y0, is_um_by_default=is_um_by_default, int_factor=int_factor, tol_pixel=tol_pixel,
                                                                        max_grid_dim = max_grid_dim, chunk_size=chunk_size,
@@ -3446,10 +3470,18 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
             start_idx = k * chunk_size_for_recon
             end_idx = min((k + 1) * chunk_size_for_recon, nr_Us)
             Us_test = OR_all_candidates['U'][start_idx:end_idx,:,:]
-            # print("**************************** iter {} *******************************".format(k))
+            # print("**************************** iter {} *******************************".format(k))             
+            if sparse_cuda_dict['rows'].shape[0] > 2e8 and mask.shape[1] > 500:
+                target_nr_voxels = int(10000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 100*100 pixels
+                half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
+                voxel_mask = cuda_forward_calc.get_regional_voxel_mask(mask[np.newaxis, :, :], (0, int(pxy[j, 0]), int(pxy[j, 1])), (0, half_size, half_size))
+                if verbose >= 0:
+                    logging.info("Use half_size of {} pixels to limit the regional indexing...".format(half_size))
+            else:
+                voxel_mask = None
             DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, sparse_cuda_dict=sparse_cuda_dict,
-                                                           hkls_sf=hkls_sf, y0=y0, is_um_by_default=is_um_by_default,
-                                                           intensity_drop_off=intensity_drop_off, sample_mask_file = sample_mask_file, twin_recon=twin_recon, verbose=verbose)
+                                                           hkls_sf=hkls_sf, y0=y0, is_um_by_default=is_um_by_default, intensity_drop_off=intensity_drop_off,
+                                                           sample_mask_file = sample_mask_file, voxel_mask = voxel_mask, twin_recon=twin_recon, verbose=verbose)
         end_j = time.perf_counter()
         if verbose >= 0:
             ind_mask = np.where(DS['mask'])
@@ -3736,6 +3768,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         Rmax = voxel_size/1000*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2 # sample radius [mm]
     else:
         Rmax = voxel_size*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2 # sample radius [mm]
+    print('Sample mask dimension is {}'.format(mask.shape))
 
     # automatically to load the last *DS.h5
     if DS is None:
@@ -3790,7 +3823,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
     # generate global OR
     if OR is None:
         OR = ori_discretize_mtex(ucell.spacegroup, plot_flag=False, verbose=verbose)
-    if verbose >= 2:
+    if verbose >= 0:
         logging.info("Number of global discretized orientations is {} for space group no. {}, crystal system of {}".format(OR['len'], ucell.spacegroup, crystal_system))
 
     # estimate number of grains
@@ -3813,13 +3846,13 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
     # iterative reconstruction by testing local sampled orientations around top candidates ranked by their matched G vectors with cf g-vectors
     # fwd_Gt (numpy array): completeness array, N*14 [Nr_simu, Nr_inter, Completeness, int_corr, ang_sum, U orientations containing 9 elements]
     fwd_Gt_match, ind_sort = fwd_Gt_match_for_one_position(dset_file, phase_str, cf_strong, OR['U'], pos = None, dsmax = dsmax, y0 = y0, is_um_by_default = is_um_by_default,
-                                                           ang_threshold = tol_angles[-1], dty_middle = dty_middle, max_grid_dim = max_grid_dim, plot_flag = plot_flag, verbose=verbose)
+                                                           ang_threshold = tol_angles[0], dty_middle = dty_middle, max_grid_dim = max_grid_dim, plot_flag = plot_flag, verbose=verbose)
     if verbose >= 0:
         completeness_values = [0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85]
         Nr_above = []
         for c in completeness_values:
             Nr_above.append(np.where(fwd_Gt_match[:,2]>c)[0].shape[0])
-        print("Completeness values, Number of G-vector match orientations with tol_angle = {} degrees:".format(tol_angles[-1]))
+        print("Completeness values, Number of G-vector match orientations with tol_angle = {} degrees:".format(tol_angles[0]))
         for completeness_values_i, Nr_above_i in zip(completeness_values, Nr_above):
             print("{:.4f},   {}".format(completeness_values_i, Nr_above_i))
         if Nr_above[-1] > 2000:
@@ -3873,9 +3906,30 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
                     start_idx = k * chunk_size_for_recon
                     end_idx = min((k + 1) * chunk_size_for_recon, nr_Us)
                     Us_test = OR_all_candidates['U'][start_idx:end_idx,:,:]
+                    if sparse_cuda_dict['rows'].shape[0] > 2e8 and mask.shape[1] > 500:
+                        stride = int(mask.shape[1]/50)
+                        voxel_mask_coarse = np.zeros_like(mask, dtype=bool)
+                        voxel_mask_coarse[::stride, ::stride] = mask[::stride, ::stride]
+                        voxel_mask_coarse = voxel_mask_coarse[np.newaxis, :, :]
+                        # find out the diffraction position roughly
+                        DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
+                                                                       voxel_mask = voxel_mask_coarse, is_um_by_default=is_um_by_default,
+                                                                       sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
+                                                                       sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
+                        comp = np.where(fwd_voxel[:, 5] > 0, fwd_voxel[:, 6]/fwd_voxel[:, 5], -np.inf)
+                        best_voxel = fwd_voxel[np.argmax(comp)]
+                        seed_index = (int(best_voxel[2]), int(best_voxel[1]), int(best_voxel[0]))  # z, y, x
+                        target_nr_voxels = int(10000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 100*100 pixels
+                        half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
+                        voxel_mask = cuda_forward_calc.get_regional_voxel_mask(mask[np.newaxis, :, :], seed_index, (0, half_size, half_size))
+                        if verbose >= 0:
+                            logging.info("Use half_size of {} pixels to limit the regional indexing...".format(half_size))
+                    else:
+                        voxel_mask = None
                     DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
-                                                                   is_um_by_default=is_um_by_default, sparse_cuda_dict=sparse_cuda_dict,
-                                                                   intensity_drop_off=intensity_drop_off, sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
+                                                                   voxel_mask = voxel_mask, is_um_by_default=is_um_by_default,
+                                                                   sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
+                                                                   sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
                 if verbose >= 0:
                     ind_mask = np.where(DS['mask'])
                     comp_values = DS['completeness'][ind_mask]
@@ -3948,12 +4002,11 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         
     # save the final output
     try:
-        tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=merge_flag, min_misori=min_misori, plot_flag=plot_flag)
-        # if not merge_flag:
-        #     try:
-        #         tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=True, min_misori=min_misori, plot_flag=plot_flag)
-        #     except Exception as e:
-        #         print("Failed to merge labels for DS: {}".format(e))
+        try:
+            tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=True, min_misori=min_misori, plot_flag=plot_flag)
+        except Exception as e:
+            print("Failed to merge labels for DS: {}, using unmerged labels instead !".format(e))
+            tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=False, min_misori=min_misori, plot_flag=plot_flag)
         h5name_tensor_map = os.path.join(ds.analysispath, ds.dsname + '_fwdG_tmap_' + phase_str + '.h5')
         h5name_DS = os.path.join(ds.analysispath, ds.dsname + '_fwdG_DS.h5')
         
@@ -4266,6 +4319,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         Rmax = voxel_size/1000*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2 # sample radius [mm] 
     else:
         Rmax = voxel_size*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2 # sample radius [mm]
+    print('Sample mask dimension is {}'.format(mask.shape))
 
     # automatically to load the last *DS.h5
     if DS is None:
@@ -4396,8 +4450,30 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                 start_idx = k * chunk_size_for_recon
                 end_idx = min((k + 1) * chunk_size_for_recon, nr_Us)
                 Us_test = OR_all_candidates['U'][start_idx:end_idx,:,:]
+
+                if sparse_cuda_dict['rows'].shape[0] > 2e8 and mask.shape[1] > 500:
+                    stride = int(mask.shape[1]/50)
+                    voxel_mask_coarse = np.zeros_like(mask, dtype=bool)
+                    voxel_mask_coarse[::stride, ::stride] = mask[::stride, ::stride]
+                    voxel_mask_coarse = voxel_mask_coarse[np.newaxis, :, :]
+                    # find out the diffraction position roughly
+                    DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
+                                                                   voxel_mask = voxel_mask_coarse, is_um_by_default=is_um_by_default,
+                                                                   sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
+                                                                   sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
+                    comp = np.where(fwd_voxel[:, 5] > 0, fwd_voxel[:, 6]/fwd_voxel[:, 5], -np.inf)
+                    best_voxel = fwd_voxel[np.argmax(comp)]
+                    seed_index = (int(best_voxel[2]), int(best_voxel[1]), int(best_voxel[0]))  # z, y, x
+                    target_nr_voxels = int(10000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 100*100 pixels
+                    half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
+                    voxel_mask = cuda_forward_calc.get_regional_voxel_mask(mask[np.newaxis, :, :], seed_index, (0, half_size, half_size))
+                    if verbose >= 0:
+                        logging.info("Use half_size of {} pixels to limit the regional indexing...".format(half_size))
+                else:
+                    voxel_mask = None
                 DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
-                                                               is_um_by_default=is_um_by_default, sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
+                                                               voxel_mask = voxel_mask, is_um_by_default=is_um_by_default,
+                                                               sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
                                                                sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
             if verbose >= 0:
                 ind_mask = np.where(DS['mask'])
@@ -4474,12 +4550,11 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         
     # save the final output
     try:
-        tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=merge_flag, min_misori=min_misori, plot_flag=plot_flag)
-        # if not merge_flag:
-        #     try:
-        #         tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=True, min_misori=min_misori, plot_flag=plot_flag)
-        #     except Exception as e:
-        #         print("Failed to merge labels for DS: {}".format(e))
+        try:
+            tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=True, min_misori=min_misori, plot_flag=plot_flag)
+        except Exception as e:
+            print("Failed to merge labels for DS: {}, using unmerged labels instead !".format(e))
+            tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=False, min_misori=min_misori, plot_flag=plot_flag)
         h5name_tensor_map = os.path.join(ds.analysispath, ds.dsname + '_fwdI_tmap_' + phase_str + '.h5')
         h5name_DS = os.path.join(ds.analysispath, ds.dsname + '_fwdI_DS.h5')
         

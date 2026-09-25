@@ -1163,7 +1163,7 @@ def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = Non
     if len(chunks_dty) > 1:
         nr_pixel_removed = np.zeros((len(chunks_dty)+1,1), dtype='int32')
     else:
-        nr_pixel_removed = np.array([0, 0], dtype='int32')    
+        nr_pixel_removed = np.array([0, 0], dtype='int32')
     for i, (start_dty, end_dty) in enumerate(chunks_dty):
         # pixel indices
         start_idx = sparse_cuda_dict['dty_indices'][start_dty].item()
@@ -1247,6 +1247,7 @@ def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = Non
     sparse_cuda_dict_filtered['nr_rot_per_dty'] = nr_rot_per_dty
     if 'rot_start_each_dty' in sparse_cuda_dict.keys():
         sparse_cuda_dict_filtered['rot_start_each_dty'] = sparse_cuda_dict['rot_start_each_dty']
+        print('I got the key of rot_start_each_dty back.')
     print("********************************* {} pixels are reduced to {} pixels now.".format(sparse_cuda_dict['rows'].shape[0], sparse_cuda_dict_filtered['rows'].shape[0]))
     if verbose >= 2:
         logging.info('Finished GPU calculation for all chunks...')
@@ -1342,7 +1343,6 @@ def filter_sparse_cuda_dict(sparse_cuda_dict, dsmin = None, dsmax = None, ds_tol
         new_nnzs = np.bincount(frame_idx, minlength=num_frames)
     
         # recompute nnzs_sum
-        print(new_nnzs)
         if len(new_nnzs) == len(sparse_cuda_dict['dtys'])*sparse_cuda_dict['nr_rot_per_dty'] + 1:
             new_nnzs = new_nnzs[:-1]
         elif len(new_nnzs) == len(sparse_cuda_dict['dtys'])*sparse_cuda_dict['nr_rot_per_dty'] - 1:
@@ -1350,7 +1350,11 @@ def filter_sparse_cuda_dict(sparse_cuda_dict, dsmin = None, dsmax = None, ds_tol
             new_nnzs = np.append(new_nnzs, 0)
     
         nnzs_2d = new_nnzs.reshape(len(sparse_cuda_dict['dtys']), sparse_cuda_dict['nr_rot_per_dty'])
-        nnzs_sum_new = np.cumsum(nnzs_2d, axis=1).reshape(-1)
+        # nnzs_sum_new = np.cumsum(nnzs_2d, axis=1).reshape(-1)
+        # corrected to start-offset convention on Sep 24th, 2026
+        ends = np.cumsum(nnzs_2d, axis=1)
+        starts = ends - nnzs_2d
+        nnzs_sum_new = starts.reshape(-1).astype(nnzs_2d.dtype)
         
         # update dty_indices
         nnz_per_dty = nnzs_2d.sum(axis=1)

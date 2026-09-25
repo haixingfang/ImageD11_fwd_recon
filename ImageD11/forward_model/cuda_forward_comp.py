@@ -380,19 +380,22 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                         dty_proj = (dty*1000 - dty_positions[0] + dty_step/2) / dty_step; // f2scan is continuously moving dty, so each dty is in the middle of a dty bin, it must shifted half step
                     else
                         dty_proj = (dty*1000 - dty_positions[0]) / dty_step;
+                    
+                    // No experimental support outside the measured translation range
+                    if (!isfinite(dty_proj) || dty_proj < 0.0f || dty_proj > (float)(nr_dty - 1)) {
+                        continue;
+                    }
+                    // clamp the indices
                     dty_left = (int)floorf(dty_proj);
                     dty_right = dty_left + 1;
-        
-                    // clamp the indices
-                    if (dty_left < 0) dty_left = 0;
-                    if (dty_left > nr_dty-1) dty_left = nr_dty-1;
-        
+                    
                     // weights
                     w_dty_right = dty_proj - dty_left;
                     w_dty_left = 1.0f - w_dty_right;
-        
-                    // handle boundary case
-                    if (dty_left == dty_right) {
+
+                    // Exactly on the last measured translation.
+                    if (dty_right >= nr_dty) {
+                        dty_right = dty_left;
                         w_dty_left = 1.0f;
                         w_dty_right = 0.0f;
                     }
@@ -1789,7 +1792,7 @@ def ds_fwd_comp(dset_file, phase_str, grainmap_file = None, dsmax = None, ds_tol
     return fwd_comp, fwd_comp_map, fwd_int_corr_map, gm
 
 
-def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample_mask.edf', voxel_size = None, dsmax = None, y0 = 0, is_um_by_default = True,
+def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample_mask.edf', voxel_mask = None, voxel_size = None, dsmax = None, y0 = 0, is_um_by_default = True,
                  int_factor = 100.0, tol_pixel = 0.5, hkls_sf = None, ds_tol = 0.005, intensity_drop_off = 0.05, max_grid_dim = 2e9, chunk_size = 50,
                  sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, twin_recon = False, plot_flag = True, verbose=1):
     """
@@ -1800,6 +1803,7 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
         Us (numpy array): N*3*3 orientation matrices
         DS (dict): dictionary grain map, contain 'U', 'B', 'labels', 'completeness', 'intensity'
         sample_mask_file (str): default filename for the sample mask sample_mask.edf
+        voxel_mask (numpy array): voxel mask for regional indexing
         voxel_size (float): voxel size for reconstruction, default is the same as ds.ystep [um]
         dsmax (float): maximum d-start [angstrom^-1]
         y0 (float): shift of center-of-rotation in microns
@@ -1889,7 +1893,24 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
     if len(sample_mask.shape)==2:
         # add an empty Z dimension
         sample_mask = sample_mask[np.newaxis, :, :]
-    voxel_list, dims = get_voxel_list_from_sample_mask(sample_mask = sample_mask, verbose = verbose)
+
+    global_sample_mask = sample_mask
+    if voxel_mask is None:
+        voxel_mask = global_sample_mask
+    else:
+        voxel_mask = np.asarray(voxel_mask, dtype=bool)
+        if voxel_mask.shape != global_sample_mask.shape:
+            raise ValueError("voxel_mask shape {} does not match DS['mask'] shape {}.".format(voxel_mask.shape, global_sample_mask.shape))    
+        voxel_mask = voxel_mask & global_sample_mask
+    if len(voxel_mask.shape) == 2:
+        # add an empty Z dimension
+        voxel_mask = voxel_mask[np.newaxis, :, :]
+    voxel_list, dims = get_voxel_list_from_sample_mask(sample_mask=voxel_mask, verbose=verbose)
+    if voxel_list.shape[0] == 0:
+        raise ValueError('voxel_mask does not contain any candidate voxels.')
+    if verbose >= 0:
+        logging.info('ds_fwd_voxel received {} voxels.'.format(voxel_list.shape[0]))
+
     if DS is not None:
         # also update voxel_lis columns corresponding to completeness and int_corr
         assert 'completeness' in DS.keys(), "DS keys must contain completeness"
@@ -1898,14 +1919,20 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
         idx = (voxel_list[:, 2].astype(int),
                voxel_list[:, 1].astype(int), 
                voxel_list[:, 0].astype(int))
-        voxel_list[:, 3] = np.where(DS['mask'][idx] & np.isnan(DS['completeness'][idx]), 0, DS['completeness'][idx])
-        voxel_list[:, 4] = np.where(DS['mask'][idx] & np.isnan(DS['intensity'][idx]), 0, DS['intensity'][idx])
+        # voxel_list[:, 3] = np.where(DS['mask'][idx] & np.isnan(DS['completeness'][idx]), 0, DS['completeness'][idx])
+        # voxel_list[:, 4] = np.where(DS['mask'][idx] & np.isnan(DS['intensity'][idx]), 0, DS['intensity'][idx])
+        voxel_list[:, 3] = np.where(voxel_mask[idx] & np.isnan(DS['completeness'][idx]), 0, DS['completeness'][idx])
+        voxel_list[:, 4] = np.where(voxel_mask[idx] & np.isnan(DS['intensity'][idx]), 0, DS['intensity'][idx])        
         if verbose >= 1:
             logging.info("Updated voxel_list info")
+    
+    global_voxel_list, global_dims = get_voxel_list_from_sample_mask(sample_mask=sample_mask, verbose=0)
+    
+    spatial_range = (np.max(global_voxel_list[:, 0:3], axis=0) - np.min(global_voxel_list[:, 0:3], axis=0))
     if is_um_by_default:
-        Rmax = ds.ystep/1000*np.sqrt(np.sum((np.max(voxel_list, axis=0) - np.min(voxel_list, axis=0))**2))/2 # sample radius [mm]
+        Rmax = ds.ystep/1000*np.sqrt(np.sum(spatial_range**2))/2 # sample radius [mm]
     else:
-        Rmax = ds.ystep*np.sqrt(np.sum((np.max(voxel_list, axis=0) - np.min(voxel_list, axis=0))**2))/2 # sample radius [mm]
+        Rmax = ds.ystep*np.sqrt(np.sum(spatial_range**2))/2      # sample radius [mm]
 
     # generate a list of B matrices
     B0 = xfab.tools.form_b_mat(ucell.lattice_parameters)/(2*np.pi) # remove the factor of 2*pi to be consistent

@@ -748,6 +748,45 @@ def get_voxel_list_from_sample_mask(sample_mask = None, sample_mask_file = None,
     return voxel_list, dims
 
 
+def get_regional_voxel_mask(sample_mask, seed_index, half_size):
+    """
+    Create a seed-centred regional voxel mask.
+    Args:
+        sample_mask:
+            Two- or three-dimensional global sample mask.
+        seed_index:
+            Seed position in array-index order. Use ``(y, x)`` for a 2D mask
+            and ``(z, y, x)`` for a 3D mask.
+        half_size:
+            Bounding-box half size. It can be one integer or one value per
+            mask dimension.
+    Returns:
+        regional_mask:
+            Boolean mask containing valid sample voxels inside the bounding
+            box.
+    """
+    sample_mask = np.asarray(sample_mask, dtype=bool)
+    if len(seed_index) != sample_mask.ndim:
+        raise ValueError('seed_index must match the dimensions of sample_mask.')
+    if np.isscalar(half_size):
+        half_size = [int(half_size)]*sample_mask.ndim
+    else:
+        half_size = [int(value) for value in half_size]
+    if len(half_size) != sample_mask.ndim:
+        raise ValueError('half_size must contain one value per mask dimension.')
+
+    regional_mask = np.zeros(sample_mask.shape, dtype=bool)
+    region_slices = []
+    for axis in range(sample_mask.ndim):
+        index_min = max(0, int(seed_index[axis]) - half_size[axis])
+        index_max = min(sample_mask.shape[axis], int(seed_index[axis]) + half_size[axis] + 1)
+        region_slices.append(slice(index_min, index_max))
+    region_slices = tuple(region_slices)
+    regional_mask[region_slices] = sample_mask[region_slices]
+
+    return regional_mask
+
+
 def find_diff_array(A, B, decimals = 6):
     """
     Find the set difference between two arrays of matrices
