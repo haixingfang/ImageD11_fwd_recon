@@ -103,7 +103,12 @@ def _kernel_source():
                                "rot_angles[0]) / (nr_rot-1);")
                 if code.count(original) != 1:
                     raise ValueError("Unexpected CUDA rotation-step definition; review kernel compatibility")
-                return code.replace(original, replacement)
+                code = code.replace(original, replacement)
+                original_dty = 'const float dty_step = dty_positions[1]-dty_positions[0];'
+                replacement_dty = 'const float dty_step = (dty_positions[nr_dty-1] - dty_positions[0]) / (nr_dty-1);'
+                if code.count(original_dty) != 1:
+                    raise ValueError('Unexpected CUDA translation-step definition; review kernel compatibility.')
+                return code.replace(original_dty, replacement_dty)
     raise ValueError("Expected cuda_code literal in cuda_forward_comp.py")
 
 
@@ -144,21 +149,37 @@ def _integer_array(value, dtype, name):
     return np.ascontiguousarray(array, dtype=dtype).reshape(-1)
 
 
-def _grid(value, name):
-    """Validate a uniform increasing scan grid required by the existing kernel.
-
-    Args:
-        value (array-like): Ordered scan coordinates; never silently sorted.
-        name (str): Error context.
-    Returns:
-        numpy.ndarray: One-dimensional float32 grid.
+def _grid(value, name, tolerance_percent=1.0):
     """
-    array = _float_array(value, name)
-    if array.ndim != 1 or len(array) < 2:
-        raise ValueError("{} needs at least two coordinates".format(name))
-    steps = np.diff(array)
-    if steps[0] <= 0 or not np.allclose(steps, steps[0], rtol=1e-3, atol=1e-5):
-        raise ValueError("{} must be uniformly increasing".format(name))
+    Validate increasing positions against an endpoint-based uniform grid.
+    Args:
+        value:
+            One-dimensional scan positions.
+        name:
+            Name used in error messages.
+        tolerance_percent:
+            Maximum position deviation as a percentage of one translation step.
+            For example, 1.0 permits a deviation of 1%.
+    Returns:
+        array:
+            Original positions as a contiguous float32 array.
+    """
+    if not np.isfinite(tolerance_percent) or not 0 <= tolerance_percent < 50:
+        raise ValueError('tolerance_percent must be in [0, 50).')
+
+    positions = np.asarray(value, dtype=np.float64)
+    if positions.ndim != 1 or positions.size < 2 or not np.isfinite(positions).all():
+        raise ValueError('{} needs at least two finite coordinates.'.format(name))
+    if np.any(np.diff(positions) <= 0):
+        raise ValueError('{} must be strictly increasing.'.format(name))
+    step = (positions[-1] - positions[0])/(positions.size - 1)
+    nominal = np.linspace(positions[0], positions[-1], positions.size)
+    residual_percent = 100*np.max(np.abs(positions - nominal))/step
+    if residual_percent > tolerance_percent:
+        raise ValueError('{} deviates by {:.6g}% of one translation step; tolerance is {}%.'.format(name, residual_percent, tolerance_percent))
+    array = np.ascontiguousarray(positions, dtype=np.float32)
+    if np.any(np.diff(array) <= 0):
+        raise ValueError('{} cannot be represented as increasing float32 coordinates.'.format(name))
     return array
 
 
@@ -377,9 +398,9 @@ class ReconstructionGPU:
         sample = _float_array(p["S"], "S", (3, 3))
         wedge = float(p.get("wedge", 0))
         angle = np.deg2rad(wedge)
-        sample = _float_array(np.array([[np.cos(angle), 0, np.sin(angle)],
+        sample = _float_array(np.dot(np.array([[np.cos(angle), 0, np.sin(angle)],
                                        [0, 1, 0],
-                                       [-np.sin(angle), 0, np.cos(angle)]]) @ sample, "S")
+                                       [-np.sin(angle), 0, np.cos(angle)]]), sample), "S")
         values = [p["Energy"], self.nr_rot, len(hkl), p["Lsam2det"],
                   p["dety00"], p["detz00"], p["dety0"], p["detz0"],
                   p["pixelysize"], p["pixelzsize"], p["detysize"], p["detzsize"],
@@ -684,8 +705,8 @@ def validate_against_legacy(sparse_cuda_dict, rot_angles, p, hkls, hkls_sf, B,
                 gpu.rot_angles, np.asarray(rot_starts), np.asarray(p["RotDet"]), parameters)
             sample = _float_array(p["S"], "S", (3, 3))
             angle = np.deg2rad(p.get("wedge", 0))
-            sample = np.array([[np.cos(angle), 0, np.sin(angle)], [0, 1, 0],
-                               [-np.sin(angle), 0, np.cos(angle)]]) @ sample
+            sample = _float_array(np.dot(np.array([[np.cos(angle), 0, np.sin(angle)],
+                               [0, 1, 0], [-np.sin(angle), 0, np.cos(angle)]]), sample), "S")
             expected = reference.run(np.asarray(positions), np.asarray(orientations),
                                      sample, np.broadcast_to(B, (len(positions), 3, 3)))
         finally:
@@ -1030,8 +1051,7 @@ def _execute_reconstruction(config, stats):
     import sys
     expected = config["conda_env"]
     if os.path.basename(os.path.normpath(sys.prefix)) != expected:
-        raise RuntimeError("Run this process in Conda environment {}; current prefix is {}".format(
-            expected, sys.prefix))
+        raise RuntimeError("Run this process in environment {}; current prefix is {}".format(expected, sys.prefix))        
     phase = config["phase_str"]
     if phase is None:
         from ImageD11.sinograms import dataset
@@ -1054,13 +1074,13 @@ def _execute_reconstruction(config, stats):
 
 class run_fwd_recon:
     """Launch the same reconstruction locally or as a single-GPU SLURM job."""
-
     def __init__(self, wkdir, phase_str=None, dsmin=None, dsmax=None, y0=0,
-                 is_um_by_default=True, dmins=None, phase_id=0, minComp=0.45,
-                 use_cluster=True, cpu_memory=350, script_name="fwd_recon_slurm.sh",
-                 backend="persistent", dset_file=None, partition="low-gpu",
-                 cpus_per_task=24, walltime="48:00:00", conda_env="ImageD11_py3p12",
-                 conda_executable="conda", code_path=None, **kwargs):
+         is_um_by_default=True, dmins=None, phase_id=0, minComp=0.45,
+         use_cluster=True, cpu_memory=350, script_name='fwd_recon_slurm.sh',
+         backend='persistent', dset_file=None, partition='low-gpu',
+         cpus_per_task=24, walltime='48:00:00', conda_env='jupyter-slurm',
+         module_name='jupyter-slurm/2025.04.5', python_executable='python3',
+         code_path=None, **kwargs):
         """Configure a run without submitting it or initializing CUDA.
 
         Args:
@@ -1081,7 +1101,7 @@ class run_fwd_recon:
             cpus_per_task (int): CPU cores for one process; defaults preserve old launcher.
             walltime (str): SLURM time limit, HH:MM:SS or D-HH:MM:SS.
             conda_env (str): Required environment for local and cluster execution.
-            conda_executable (str): Conda command or absolute path on the cluster host.
+            module_name (str): Conda command or absolute path on the cluster host.
             code_path (str, optional): Shared ImageD11 checkout root; defaults to this checkout.
             **kwargs: Existing fwd_recon options and, for persistent mode,
                 gpu_batch_size, gpu_memory_fraction and rotation_tolerance_frames.
@@ -1134,56 +1154,89 @@ class run_fwd_recon:
         options = dict(kwargs, dsmin=dsmin, dsmax=dsmax, y0=y0,
                        is_um_by_default=is_um_by_default, dmins=dmins,
                        phase_id=phase_id, minComp=minComp)
+        self.module_name = module_name
+        self.python_executable = python_executable
         self.config = dict(dset_file=os.path.abspath(dset_file), phase_str=phase_str,
                            backend=backend, conda_env=conda_env, options=options)
         self.use_cluster = use_cluster
         self.cpu_memory, self.cpus_per_task = int(cpu_memory), int(cpus_per_task)
         self.partition, self.walltime, self.script_name = partition, walltime, script_name
-        self.conda_executable = conda_executable
+        self.python_executable = python_executable
         self.code_path = os.path.abspath(code_path or os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
         self.gpu_stats = {}
         self.job_info = None
 
-    def generate_slurm_script(self):
-        """Write a unique configuration and SLURM script, without submitting it.
 
+    def generate_slurm_script(self):
+        """
+        Write an ESRF-compatible SLURM script and reconstruction configuration.
         Returns:
-            str: Absolute script path; job_info contains config and log paths.
+            script:
+                Absolute path of the generated SLURM script.
         """
         import shlex
         import uuid
-        if os.name == "nt":
-            raise RuntimeError("Generate/submit SLURM jobs from the Linux cluster host with shared paths")
-        engine = os.path.join(self.code_path, "ImageD11", "forward_model", "cuda_recon_engine.py")
+        if os.name == 'nt':
+            raise RuntimeError('Generate and submit SLURM jobs from the ESRF Linux cluster.')
+        engine = os.path.join(self.code_path, 'ImageD11', 'forward_model', 'cuda_recon_engine.py')
         if not os.path.isfile(engine):
-            raise ValueError("code_path does not contain cuda_recon_engine.py")
-        job_dir = os.path.join(self.wkdir, "slurm_fwd_recon", uuid.uuid4().hex)
+            raise ValueError('code_path does not contain cuda_recon_engine.py')
+        job_dir = os.path.join(self.wkdir, 'slurm_fwd_recon', uuid.uuid4().hex)
         os.makedirs(job_dir)
-        config_path = os.path.join(job_dir, "config.json")
+    
+        config_path = os.path.join(job_dir, 'config.json')
         _write_run_config(config_path, self.config)
+    
         script = os.path.join(job_dir, self.script_name)
-        stdout = os.path.join(job_dir, "recon_%j.out")
-        stderr = os.path.join(job_dir, "recon_%j.err")
-        command = [self.conda_executable, "run", "--no-capture-output", "-n",
-                   self.config["conda_env"], "python", "-u", engine, "--config", config_path]
-        lines = ["#!/bin/bash", "#SBATCH --job-name=cuda_fwd_recon",
-                 "#SBATCH --output={}".format(shlex.quote(stdout)),
-                 "#SBATCH --error={}".format(shlex.quote(stderr)),
-                 "#SBATCH --partition={}".format(self.partition),
-                 "#SBATCH --gres=gpu:1", "#SBATCH --nodes=1", "#SBATCH --ntasks=1",
-                 "#SBATCH --cpus-per-task={}".format(self.cpus_per_task),
-                 "#SBATCH --mem={}G".format(self.cpu_memory),
-                 "#SBATCH --time={}".format(self.walltime), "set -euo pipefail",
-                 "export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1",
-                 "export PYTHONPATH={}".format(shlex.quote(self.code_path)),
-                 "export PYTHONDONTWRITEBYTECODE=1",
-                 "cd {}".format(shlex.quote(self.wkdir)),
-                 "exec " + shlex.join(command)]
-        with open(script, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write("\n".join(lines) + "\n")
+        stdout = os.path.join(job_dir, 'fwd_recon_slurm_%j.out')
+        stderr = os.path.join(job_dir, 'fwd_recon_slurm_%j.err')
+        command = [self.python_executable, '-u', engine, '--config', config_path]
+    
+        lines = [
+            '#!/bin/bash',
+            '#SBATCH --job-name=cuda_fwd_recon',
+            '#SBATCH --output={}'.format(shlex.quote(stdout)),
+            '#SBATCH --error={}'.format(shlex.quote(stderr)),
+            '#SBATCH --partition={}'.format(self.partition),
+            '#SBATCH --gres=gpu:1',
+            '#SBATCH --nodes=1',
+            '#SBATCH --ntasks-per-node=1',
+            '#SBATCH --cpus-per-task={}'.format(self.cpus_per_task),
+            '#SBATCH --mem={}G'.format(self.cpu_memory),
+            '#SBATCH --time={}'.format(self.walltime),
+            '',
+            'echo "===== JOB START ====="',
+            'date',
+            '',
+            'set -eo pipefail',
+            '',
+            'if [ "${CONDA_DEFAULT_ENV:-}" != "jupyter-slurm" ]; then',
+            '    module load {}'.format(shlex.quote(self.module_name)),
+            'fi',
+            '',
+            'set -u',
+            'export OMP_NUM_THREADS=1',
+            'export OPENBLAS_NUM_THREADS=1',
+            'export MKL_NUM_THREADS=1',
+            'export PYTHONPATH={}'.format(shlex.quote(self.code_path)),
+            'export PYTHONDONTWRITEBYTECODE=1',
+            '',
+            'cd {}'.format(shlex.quote(self.wkdir)),
+            '',
+            'echo "Python executable: $(which python3)"',
+            'echo "Conda environment: ${CONDA_DEFAULT_ENV:-none}"',
+            '',
+            shlex.join(command),
+            '',
+            'echo "===== JOB END ====="',
+            'date'
+        ]
+        with open(script, 'w', encoding='utf-8', newline='\n') as stream:
+            stream.write('\n'.join(lines) + '\n')
         self.job_info = dict(script=script, config=config_path, stdout=stdout, stderr=stderr,
-                             stats=os.path.join(job_dir, "gpu_stats.json"))
+                             stats=os.path.join(job_dir, 'gpu_stats.json'))    
         return script
+        
 
     def run(self):
         """Execute locally or submit one SLURM job with checked error handling.

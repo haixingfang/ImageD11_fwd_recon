@@ -2172,7 +2172,8 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
 
         nr_indexed = [np.where(DS['completeness']>=0.45)[0].shape[0], np.where(DS['completeness']>=0.65)[0].shape[0], np.where(DS['completeness']>=0.85)[0].shape[0]]  # number of voxels with completeness >= 0.45, 0.65, 0.85
         nr_indexed = np.array(nr_indexed)
-        print("Indexed {}/{} = {} voxels with completeness >=0.45, 0.65, 0.85, respectively, ...".format(nr_indexed, voxel_list.shape[0], nr_indexed/voxel_list.shape[0]))
+        nr_total = np.count_nonzero(DS['mask'])
+        print("Indexed {}/{} = {} voxels with completeness >=0.45, 0.65, 0.85, respectively, ...".format(nr_indexed, nr_total, nr_indexed/nr_total))
         # TO DO, save the DS output
     else:
         fwd_voxel = None
