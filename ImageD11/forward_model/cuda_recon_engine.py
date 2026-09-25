@@ -608,7 +608,7 @@ class ReconstructionGPU:
         self._configured = False
         self._closed = True
         if failures:
-            raise RuntimeError("CUDA buffer cleanup failed") from failures[0]
+            raise RuntimeError("CUDA buffer cleanup failed: {}".format(failures[0]))
 
     def __enter__(self):
         """Return this live engine.
@@ -664,7 +664,7 @@ def validate_against_legacy(sparse_cuda_dict, rot_angles, p, hkls, hkls_sf, B,
         Regional winner scores are also compared against explicit paired scores;
         tied winners may have different indices but must have equal completeness.
     """
-    if len(sparse_cuda_dict["rows"]) > 1_000_000:
+    if len(sparse_cuda_dict["rows"]) > 1000000:
         raise ValueError("Use a small dataset (at most 1e6 pixels) for GPU validation")
     if not len(positions):
         raise ValueError("Provide at least one paired evaluation")
@@ -967,7 +967,7 @@ def fwd_recon_persistent(dset_file, phase_str, *args, **kwargs):
     try:
         result = _persistent_workflow(legacy, session)(*bound.args, **bound.kwargs)
         if session.error is not None:
-            raise RuntimeError("Persistent GPU scoring failed inside the legacy workflow") from session.error
+            raise RuntimeError("Persistent GPU scoring failed inside the legacy workflow: {}".format(session.error))
         return result
     finally:
         if session.gpu is not None:
