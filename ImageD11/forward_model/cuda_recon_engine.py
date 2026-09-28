@@ -26,17 +26,57 @@ its attenuation model, remain. A deployed GPU comparison is required before
 production use; use validate_against_legacy on a small valid dataset.
 """
 
+from __future__ import division, print_function, unicode_literals
+
 __author__ = "Haixing Fang"
 __email__ = "haixingfang868@gmail.com"
 
 import ast
 import hashlib
+import io
+import sys
 import os
 import re
 import threading
 import warnings
 
 import numpy as np
+
+if sys.version_info[0] == 2:
+    import __builtin__ as builtin_types
+    string_types = (builtin_types.basestring,)
+    integer_types = (int, builtin_types.long)
+else:
+    string_types = (str,)
+    integer_types = (int,)
+
+
+def _fullmatch(pattern, value):
+    """Match an entire string on Python 2.7 and Python 3."""
+    return re.match("(?:" + pattern + r")\Z", value)
+
+
+def _shell_quote(value):
+    """Quote one POSIX shell argument."""
+    import shlex
+    if hasattr(shlex, "quote"):
+        return shlex.quote(value)
+    from pipes import quote
+    return quote(value)
+
+
+def _submit_job(script):
+    """Submit a script and report failure with captured output."""
+    import subprocess
+    command = ["sbatch", "--parsable", script]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True)
+    stdout, stderr = process.communicate()
+    if process.returncode:
+        error = subprocess.CalledProcessError(process.returncode, command, output=stdout)
+        error.stderr = stderr
+        raise error
+    return stdout.strip()
 
 
 def _cuda_backend():
@@ -87,7 +127,7 @@ def _kernel_source():
         str: CUDA source with the rotation step derived from the full scan span.
     """
     path = os.path.join(os.path.dirname(__file__), "cuda_forward_comp.py")
-    with open(path, encoding="utf-8-sig") as source:
+    with io.open(path, encoding="utf-8-sig") as source:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
             tree = ast.parse(source.read(), filename=path)
@@ -96,7 +136,7 @@ def _kernel_source():
                 isinstance(target, ast.Name) and target.id == "cuda_code"
                 for target in node.targets):
             code = ast.literal_eval(node.value)
-            if isinstance(code, str) and "forward_voxel_kernel" in code:
+            if isinstance(code, string_types) and "forward_voxel_kernel" in code:
                 _require_translation_bounds(code)
                 original = "const float rot_step = rot_angles[1]-rot_angles[0];"
                 replacement = ("const float rot_step = (rot_angles[nr_rot-1] - "
@@ -211,7 +251,7 @@ def _rotation_grid(value, tolerance):
     return grid, float(step), residual
 
 
-class ReconstructionGPU:
+class ReconstructionGPU(object):
     """Own persistent sparse buffers and reusable scoring workspaces."""
 
     def __init__(self, sparse_cuda_dict, rot_angles, batch_size=8192,
@@ -244,7 +284,7 @@ class ReconstructionGPU:
         self._configured = False
         self.stats = dict(sparse_uploads=0, sparse_bytes=0, request_bytes=0,
                           allocations=0, launches=0)
-        self._thread = threading.get_ident()
+        self._thread = threading.current_thread().ident
         self.rot_angles, self.rotation_step_deg, self.rotation_residual_frames = _rotation_grid(
             rot_angles, rotation_tolerance_frames)
         self.rot_angles.setflags(write=False)
@@ -316,7 +356,7 @@ class ReconstructionGPU:
         """Reject closed objects and use from another thread or CUDA context."""
         if self._closed:
             raise RuntimeError("GPU engine is closed")
-        if threading.get_ident() != self._thread or self._cuda.Context.get_current() != self._context:
+        if threading.current_thread().ident != self._thread or self._cuda.Context.get_current() != self._context:
             raise RuntimeError("Use the engine on its creating thread and CUDA context")
 
     def _buffer(self, name, size):
@@ -676,7 +716,7 @@ def validate_against_legacy(sparse_cuda_dict, rot_angles, p, hkls, hkls_sf, B,
         np.testing.assert_allclose(actual, repeated, rtol=1e-6, atol=1e-7)
         assert gpu.stats["sparse_bytes"] == sparse_bytes
         source_path = os.path.join(os.path.dirname(__file__), "cuda_forward_comp.py")
-        with open(source_path, encoding="utf-8-sig") as source:
+        with io.open(source_path, encoding="utf-8-sig") as source:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
                 tree = ast.parse(source.read(), filename=source_path)
@@ -687,7 +727,10 @@ def validate_against_legacy(sparse_cuda_dict, rot_angles, p, hkls, hkls_sf, B,
         _, compiler = _cuda_backend()
         namespace = dict(np=np, cuda=gpu._cuda, SourceModule=compiler,
                          cuda_code=_kernel_source())
-        exec(compile(ast.Module(body=nodes, type_ignores=[]), source_path, "exec"), namespace)
+        module = ast.Module(body=nodes)
+        if hasattr(ast, "TypeIgnore"):
+            module.type_ignores = []
+        eval(compile(module, source_path, "exec"), namespace)
         reference = namespace["ForwardComp"]()
         try:
             weights = configuration.get("hkls_weight")
@@ -742,12 +785,13 @@ def _private_module(module):
         if isinstance(value, types.FunctionType) and value.__globals__ is vars(module):
             clone = types.FunctionType(value.__code__, proxy.__dict__, value.__name__,
                                        value.__defaults__, value.__closure__)
-            clone.__kwdefaults__ = value.__kwdefaults__
+            if hasattr(value, "__kwdefaults__"):
+                clone.__kwdefaults__ = value.__kwdefaults__
             proxy.__dict__[name] = clone
     return proxy
 
 
-class _ReconstructionSession:
+class _ReconstructionSession(object):
     """Bridge legacy calculator lifetimes to one persistent GPU owner."""
 
     def __init__(self, options, f2scan):
@@ -772,7 +816,7 @@ class _ReconstructionSession:
         return _PersistentCalculator(self)
 
 
-class _PersistentCalculator:
+class _PersistentCalculator(object):
     """Implement the ForwardComp methods used by the existing Python workflow."""
 
     def __init__(self, session):
@@ -961,11 +1005,10 @@ def fwd_recon_persistent(dset_file, phase_str, *args, **kwargs):
     stats = kwargs.pop("gpu_stats", None)
     if stats is not None and not isinstance(stats, dict):
         raise ValueError("gpu_stats must be a dictionary")
-    bound = inspect.signature(legacy.fwd_recon).bind(dset_file, phase_str, *args, **kwargs)
-    bound.apply_defaults()
-    session = _ReconstructionSession(options, bound.arguments.get("f2scan", False))
+    bound = inspect.getcallargs(legacy.fwd_recon, dset_file, phase_str, *args, **kwargs)
+    session = _ReconstructionSession(options, bound.get("f2scan", False))
     try:
-        result = _persistent_workflow(legacy, session)(*bound.args, **bound.kwargs)
+        result = _persistent_workflow(legacy, session)(**bound)
         if session.error is not None:
             raise RuntimeError("Persistent GPU scoring failed inside the legacy workflow: {}".format(session.error))
         return result
@@ -1000,17 +1043,17 @@ def _write_run_config(path, config):
             if isinstance(value, np.generic):
                 return encode(value.item())
             if isinstance(value, dict):
-                if "__array__" in value or any(not isinstance(k, str) for k in value):
+                if "__array__" in value or any(not isinstance(k, string_types) for k in value):
                     raise ValueError("Configuration keys must be strings; __array__ is reserved")
                 return {k: encode(v) for k, v in value.items()}
             if isinstance(value, (list, tuple)):
                 return [encode(v) for v in value]
-            if value is None or isinstance(value, (str, bool, int, float)):
+            if value is None or isinstance(value, string_types + integer_types + (bool, float)):
                 return value
             raise ValueError("Unsupported configuration value: {}".format(type(value).__name__))
         encoded = encode(config)
-    with open(path, "w", encoding="utf-8") as stream:
-        json.dump(encoded, stream, indent=2, allow_nan=False)
+    with io.open(path, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(encoded, indent=2, allow_nan=False))
 
 
 def _read_run_config(path):
@@ -1023,7 +1066,7 @@ def _read_run_config(path):
     """
     import json
     import h5py
-    with open(path, encoding="utf-8") as stream:
+    with io.open(path, encoding="utf-8") as stream:
         config = json.load(stream)
     with h5py.File(os.path.splitext(path)[0] + ".h5", "r") as arrays:
         def decode(value):
@@ -1059,11 +1102,12 @@ def _execute_reconstruction(config, stats):
         if len(phases) != 1:
             raise ValueError("Specify phase_str when the dataset contains multiple phases")
         phase = next(iter(phases))
-    with open(__file__, "rb") as stream:
+    with io.open(__file__, "rb") as stream:
         digest = hashlib.sha256(stream.read()).hexdigest()
-    print("Reconstruction backend: {}".format(config["backend"]), flush=True)
-    print("Python: {}; environment: {}".format(sys.executable, sys.prefix), flush=True)
-    print("Engine: {}; SHA256: {}".format(__file__, digest), flush=True)
+    sys.stdout.write("Reconstruction backend: {}\n".format(config["backend"]))
+    sys.stdout.write("Python: {}; environment: {}\n".format(sys.executable, sys.prefix))
+    sys.stdout.write("Engine: {}; SHA256: {}\n".format(__file__, digest))
+    sys.stdout.flush()
     options = dict(config["options"])
     if config["backend"] == "persistent":
         options["gpu_stats"] = stats
@@ -1072,7 +1116,7 @@ def _execute_reconstruction(config, stats):
     return legacy.fwd_recon(config["dset_file"], phase, **options)
 
 
-class run_fwd_recon:
+class run_fwd_recon(object):
     """Launch the same reconstruction locally or as a single-GPU SLURM job."""
     def __init__(self, wkdir, phase_str=None, dsmin=None, dsmax=None, y0=0,
          is_um_by_default=True, dmins=None, phase_id=0, minComp=0.45,
@@ -1125,26 +1169,26 @@ class run_fwd_recon:
             dset_file = os.path.join(self.wkdir, dset_file)
         if not os.path.isfile(dset_file):
             raise ValueError("Dataset file does not exist: {}".format(dset_file))
-        if os.path.basename(script_name) != script_name or not re.fullmatch(r"[A-Za-z0-9_.-]+", script_name):
+        if os.path.basename(script_name) != script_name or not _fullmatch(r"[A-Za-z0-9_.-]+", script_name):
             raise ValueError("script_name must be a simple filename")
-        if not re.fullmatch(r"[A-Za-z0-9_,.-]+", partition):
+        if not _fullmatch(r"[A-Za-z0-9_,.-]+", partition):
             raise ValueError("Invalid SLURM partition")
-        if not re.fullmatch(r"(?:[0-9]+-)?[0-9]+:[0-5][0-9]:[0-5][0-9]", walltime):
+        if not _fullmatch(r"(?:[0-9]+-)?[0-9]+:[0-5][0-9]:[0-5][0-9]", walltime):
             raise ValueError("walltime must be HH:MM:SS or D-HH:MM:SS")
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+", conda_env):
+        if not _fullmatch(r"[A-Za-z0-9_.-]+", conda_env):
             raise ValueError("conda_env must be an environment name")
         for name, value in (("cpu_memory", cpu_memory), ("cpus_per_task", cpus_per_task)):
             if isinstance(value, bool) or int(value) != value or value < 1:
                 raise ValueError("{} must be a positive integer".format(name))
         # Validate keyword names without importing the CUDA reconstruction stack.
         path = os.path.join(os.path.dirname(__file__), "cuda_forward_recon.py")
-        with open(path, encoding="utf-8-sig") as stream:
+        with io.open(path, encoding="utf-8-sig") as stream:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
                 tree = ast.parse(stream.read())
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                         and node.name == "fwd_recon")
-        allowed = {arg.arg for arg in function.args.args}
+        allowed = {getattr(arg, "arg", getattr(arg, "id", None)) for arg in function.args.args}
         engine_options = {"gpu_batch_size", "gpu_memory_fraction", "rotation_tolerance_frames"}
         if backend == "persistent":
             allowed.update(engine_options)
@@ -1174,7 +1218,6 @@ class run_fwd_recon:
             script:
                 Absolute path of the generated SLURM script.
         """
-        import shlex
         import uuid
         if os.name == 'nt':
             raise RuntimeError('Generate and submit SLURM jobs from the ESRF Linux cluster.')
@@ -1195,8 +1238,8 @@ class run_fwd_recon:
         lines = [
             '#!/bin/bash',
             '#SBATCH --job-name=cuda_fwd_recon',
-            '#SBATCH --output={}'.format(shlex.quote(stdout)),
-            '#SBATCH --error={}'.format(shlex.quote(stderr)),
+            '#SBATCH --output={}'.format(_shell_quote(stdout)),
+            '#SBATCH --error={}'.format(_shell_quote(stderr)),
             '#SBATCH --partition={}'.format(self.partition),
             '#SBATCH --gres=gpu:1',
             '#SBATCH --nodes=1',
@@ -1211,27 +1254,27 @@ class run_fwd_recon:
             'set -eo pipefail',
             '',
             'if [ "${CONDA_DEFAULT_ENV:-}" != "jupyter-slurm" ]; then',
-            '    module load {}'.format(shlex.quote(self.module_name)),
+            '    module load {}'.format(_shell_quote(self.module_name)),
             'fi',
             '',
             'set -u',
             'export OMP_NUM_THREADS=1',
             'export OPENBLAS_NUM_THREADS=1',
             'export MKL_NUM_THREADS=1',
-            'export PYTHONPATH={}'.format(shlex.quote(self.code_path)),
+            'export PYTHONPATH={}'.format(_shell_quote(self.code_path)),
             'export PYTHONDONTWRITEBYTECODE=1',
             '',
-            'cd {}'.format(shlex.quote(self.wkdir)),
+            'cd {}'.format(_shell_quote(self.wkdir)),
             '',
             'echo "Python executable: $(which python3)"',
             'echo "Conda environment: ${CONDA_DEFAULT_ENV:-none}"',
             '',
-            shlex.join(command),
+            " ".join(_shell_quote(value) for value in command),
             '',
             'echo "===== JOB END ====="',
             'date'
         ]
-        with open(script, 'w', encoding='utf-8', newline='\n') as stream:
+        with io.open(script, 'w', encoding='utf-8', newline='\n') as stream:
             stream.write('\n'.join(lines) + '\n')
         self.job_info = dict(script=script, config=config_path, stdout=stdout, stderr=stderr,
                              stats=os.path.join(job_dir, 'gpu_stats.json'))    
@@ -1247,12 +1290,9 @@ class run_fwd_recon:
         if not self.use_cluster:
             self.gpu_stats.clear()
             return _execute_reconstruction(self.config, self.gpu_stats)
-        import subprocess
         script = self.generate_slurm_script()
-        result = subprocess.run(["sbatch", "--parsable", script], check=True,
-                                capture_output=True, text=True)
-        response = result.stdout.strip()
-        if not re.fullmatch(r"[0-9]+(?:;[^\s;]+)?", response):
+        response = _submit_job(script)
+        if not _fullmatch(r"[0-9]+(?:;[^\s;]+)?", response):
             raise RuntimeError("Unexpected sbatch response: {}".format(response))
         job_id = response.split(";", 1)[0]
         self.job_info["job_id"] = job_id
@@ -1272,8 +1312,8 @@ def _run_job_file(path):
     try:
         _execute_reconstruction(_read_run_config(path), stats)
     finally:
-        with open(os.path.join(os.path.dirname(path), "gpu_stats.json"), "w", encoding="utf-8") as stream:
-            json.dump(stats, stream, indent=2)
+        with io.open(os.path.join(os.path.dirname(path), "gpu_stats.json"), "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(stats, indent=2))
 
 
 if __name__ == "__main__":
