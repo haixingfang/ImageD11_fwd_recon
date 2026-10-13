@@ -377,9 +377,8 @@ class ReconstructionGPU:
         sample = _float_array(p["S"], "S", (3, 3))
         wedge = float(p.get("wedge", 0))
         angle = np.deg2rad(wedge)
-        sample = _float_array(np.array([[np.cos(angle), 0, np.sin(angle)],
-                                       [0, 1, 0],
-                                       [-np.sin(angle), 0, np.cos(angle)]]) @ sample, "S")
+        rotation_wedge = np.array([[np.cos(angle), 0, np.sin(angle)], [0, 1, 0], [-np.sin(angle), 0, np.cos(angle)]])
+        sample = _float_array(np.dot(rotation_wedge, sample), "S")
         values = [p["Energy"], self.nr_rot, len(hkl), p["Lsam2det"],
                   p["dety00"], p["detz00"], p["dety0"], p["detz0"],
                   p["pixelysize"], p["pixelzsize"], p["detysize"], p["detzsize"],
@@ -587,7 +586,7 @@ class ReconstructionGPU:
         self._configured = False
         self._closed = True
         if failures:
-            raise RuntimeError("CUDA buffer cleanup failed") from failures[0]
+            raise RuntimeError("CUDA buffer cleanup failed: {}".format(failures[0]))
 
     def __enter__(self):
         """Return this live engine.
@@ -643,7 +642,7 @@ def validate_against_legacy(sparse_cuda_dict, rot_angles, p, hkls, hkls_sf, B,
         Regional winner scores are also compared against explicit paired scores;
         tied winners may have different indices but must have equal completeness.
     """
-    if len(sparse_cuda_dict["rows"]) > 1_000_000:
+    if len(sparse_cuda_dict["rows"]) > 1000000:
         raise ValueError("Use a small dataset (at most 1e6 pixels) for GPU validation")
     if not len(positions):
         raise ValueError("Provide at least one paired evaluation")
@@ -684,8 +683,8 @@ def validate_against_legacy(sparse_cuda_dict, rot_angles, p, hkls, hkls_sf, B,
                 gpu.rot_angles, np.asarray(rot_starts), np.asarray(p["RotDet"]), parameters)
             sample = _float_array(p["S"], "S", (3, 3))
             angle = np.deg2rad(p.get("wedge", 0))
-            sample = np.array([[np.cos(angle), 0, np.sin(angle)], [0, 1, 0],
-                               [-np.sin(angle), 0, np.cos(angle)]]) @ sample
+            rotation_wedge = np.array([[np.cos(angle), 0, np.sin(angle)], [0, 1, 0], [-np.sin(angle), 0, np.cos(angle)]])
+            sample = np.dot(rotation_wedge, sample)
             expected = reference.run(np.asarray(positions), np.asarray(orientations),
                                      sample, np.broadcast_to(B, (len(positions), 3, 3)))
         finally:
@@ -946,7 +945,7 @@ def fwd_recon_persistent(dset_file, phase_str, *args, **kwargs):
     try:
         result = _persistent_workflow(legacy, session)(*bound.args, **bound.kwargs)
         if session.error is not None:
-            raise RuntimeError("Persistent GPU scoring failed inside the legacy workflow") from session.error
+            raise RuntimeError("Persistent GPU scoring failed inside the legacy workflow: {}".format(session.error))
         return result
     finally:
         if session.gpu is not None:
