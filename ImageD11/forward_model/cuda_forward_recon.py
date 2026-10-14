@@ -2986,7 +2986,8 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
         for (j, pos0) in enumerate(sxyz):
             # first computation of the completeness for the seeding point
             start_j = time.perf_counter()
-            logging.info("Iteractive reconstruction {}: testing position no. {} / {}, pos0 = {} mm, indices = {} ......".format(i+istart_to_save, j, sxyz.shape[0], pos0, [0, pxy[j,:]]))
+            indices = [0] + pxy[j, :].astype(int).tolist()
+            logging.info("Iteractive reconstruction {}: testing position no. {} / {}, pos0 = {} mm, indices = {} ......".format(i+istart_to_save, j, sxyz.shape[0], pos0, indices))
             fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR, pos0 = pos0,
                                                                            hkls_sf = hkls_sf, y0=y0, is_um_by_default=is_um_by_default,
                                                                            int_factor=int_factor, tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
@@ -3074,7 +3075,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                 Us_test = OR_all_candidates['U'][start_idx:end_idx,:,:]
                 # print("**************************** iter {} *******************************".format(k))
                 if sparse_cuda_dict['rows'].shape[0] > 2e8 and mask.shape[1] > 500:
-                    target_nr_voxels = int(10000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 100*100 pixels
+                    target_nr_voxels = int(100000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 300*300 pixels
                     half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
                     voxel_mask = cuda_forward_calc.get_regional_voxel_mask(mask[np.newaxis, :, :], (0, int(pxy[j, 0]), int(pxy[j, 1])), (0, half_size, half_size))
                     if verbose >= 0:
@@ -3087,14 +3088,14 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
             end_j = time.perf_counter()
             if verbose >= 0:
                 ind_mask = np.where(DS['mask'])
-                comp_values = DS['completeness'][ind_mask]
-                int_corr_mean = np.sum(DS['intensity'][ind_mask]) / comp_values.size
-                if comp_values.size > 0:
-                    comp_loss = (comp_values.size - np.sum(comp_values)) / comp_values.size
+                nr_total = np.count_nonzero(DS['mask'])
+                if nr_total > 0:
+                    comp_loss = 1.0 - np.nansum(DS['completeness'][ind_mask], dtype=np.float64)/nr_total
+                    int_corr_mean = np.nansum(DS['intensity'][ind_mask], dtype=np.float64)/nr_total
                     logging.info("*********************************** comp_loss = {} *********************************************".format(comp_loss))
                     logging.info("*********************************** int_corr_mean = {} *********************************************".format(int_corr_mean))
                 logging.info("*********************************** execution time = {:.2f} s *********************************************".format(end_j - start_j))
-
+            
             # save temporary output
             if (j % 50 == 0 and j > 0) or j == sxyz.shape[0]-1:
                 try:
@@ -3386,7 +3387,8 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
     for (j, pos0) in enumerate(sxyz):
         # first computation of the completeness for the seeding point
         start_j = time.perf_counter()
-        logging.info("Testing position no. {} / {}, pos0 = {} mm, indices = {} ......".format(j, sxyz.shape[0], pos0, [0, pxy[j,:]]))
+        indices = [0] + pxy[j, :].astype(int).tolist()
+        logging.info("Testing position no. {} / {}, pos0 = {} mm, indices = {} ......".format(j, sxyz.shape[0], pos0, indices))
         fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR, pos0 = pos0, hkls_sf=hkls_sf,
                                                                        y0=y0, is_um_by_default=is_um_by_default, int_factor=int_factor, tol_pixel=tol_pixel,
                                                                        max_grid_dim = max_grid_dim, chunk_size=chunk_size,
@@ -3463,7 +3465,7 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         if chunk_size_for_recon > 700:
             max_iter = max(1, min(nr_Us // chunk_size_for_recon, 2)) # limit the maximum iteration
         else:
-            max_iter = max(1, min(nr_Us // chunk_size_for_recon, 3)) # limit the maximum iteration            
+            max_iter = max(1, min(nr_Us // chunk_size_for_recon, 3)) # limit the maximum iteration
         if verbose >= 0:
             logging.info("Got {} sampled orientations, but I will limit the optimization to {} times {} = {} orientation candidates.".format(nr_Us, max_iter, chunk_size_for_recon, max_iter*chunk_size_for_recon))
         for k in range(max_iter):
@@ -3472,7 +3474,7 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
             Us_test = OR_all_candidates['U'][start_idx:end_idx,:,:]
             # print("**************************** iter {} *******************************".format(k))             
             if sparse_cuda_dict['rows'].shape[0] > 2e8 and mask.shape[1] > 500:
-                target_nr_voxels = int(10000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 100*100 pixels
+                target_nr_voxels = int(100000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 300*300 pixels
                 half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
                 voxel_mask = cuda_forward_calc.get_regional_voxel_mask(mask[np.newaxis, :, :], (0, int(pxy[j, 0]), int(pxy[j, 1])), (0, half_size, half_size))
                 if verbose >= 0:
@@ -3485,10 +3487,10 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         end_j = time.perf_counter()
         if verbose >= 0:
             ind_mask = np.where(DS['mask'])
-            comp_values = DS['completeness'][ind_mask]
-            int_corr_mean = np.sum(DS['intensity'][ind_mask]) / comp_values.size
-            if comp_values.size > 0:
-                comp_loss = (comp_values.size - np.sum(comp_values)) / comp_values.size
+            nr_total = np.count_nonzero(DS['mask'])                
+            if nr_total > 0:
+                comp_loss = 1.0 - np.nansum(DS['completeness'][ind_mask], dtype=np.float64)/nr_total
+                int_corr_mean = np.nansum(DS['intensity'][ind_mask], dtype=np.float64)/nr_total
                 logging.info("*********************************** comp_loss = {} *********************************************".format(comp_loss))
                 logging.info("*********************************** int_corr_mean = {} *********************************************".format(int_corr_mean))
                 if np.abs(comp_loss0-comp_loss) <= 1e-5:
@@ -3919,7 +3921,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
                         comp = np.where(fwd_voxel[:, 5] > 0, fwd_voxel[:, 6]/fwd_voxel[:, 5], -np.inf)
                         best_voxel = fwd_voxel[np.argmax(comp)]
                         seed_index = (int(best_voxel[2]), int(best_voxel[1]), int(best_voxel[0]))  # z, y, x
-                        target_nr_voxels = int(10000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 100*100 pixels
+                        target_nr_voxels = int(100000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 300*300 pixels
                         half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
                         voxel_mask = cuda_forward_calc.get_regional_voxel_mask(mask[np.newaxis, :, :], seed_index, (0, half_size, half_size))
                         if verbose >= 0:
@@ -3932,10 +3934,10 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
                                                                    sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
                 if verbose >= 0:
                     ind_mask = np.where(DS['mask'])
-                    comp_values = DS['completeness'][ind_mask]
-                    int_corr_mean = np.sum(DS['intensity'][ind_mask]) / comp_values.size
-                    if comp_values.size > 0:
-                        comp_loss = (comp_values.size - np.sum(comp_values)) / comp_values.size
+                    nr_total = np.count_nonzero(DS['mask'])                
+                    if nr_total > 0:
+                        comp_loss = 1.0 - np.nansum(DS['completeness'][ind_mask], dtype=np.float64)/nr_total
+                        int_corr_mean = np.nansum(DS['intensity'][ind_mask], dtype=np.float64)/nr_total
                         logging.info("*********************************** comp_loss = {} *********************************************".format(comp_loss))
                         logging.info("*********************************** int_corr_mean = {} *********************************************".format(int_corr_mean))
 
@@ -4464,7 +4466,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                     comp = np.where(fwd_voxel[:, 5] > 0, fwd_voxel[:, 6]/fwd_voxel[:, 5], -np.inf)
                     best_voxel = fwd_voxel[np.argmax(comp)]
                     seed_index = (int(best_voxel[2]), int(best_voxel[1]), int(best_voxel[0]))  # z, y, x
-                    target_nr_voxels = int(10000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 100*100 pixels
+                    target_nr_voxels = int(100000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 300*300 pixels
                     half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
                     voxel_mask = cuda_forward_calc.get_regional_voxel_mask(mask[np.newaxis, :, :], seed_index, (0, half_size, half_size))
                     if verbose >= 0:
@@ -4477,12 +4479,13 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                                                                sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
             if verbose >= 0:
                 ind_mask = np.where(DS['mask'])
-                comp_values = DS['completeness'][ind_mask]
-                int_corr_mean = np.sum(DS['intensity'][ind_mask]) / comp_values.size
-                if comp_values.size > 0:
-                    comp_loss = (comp_values.size - np.sum(comp_values)) / comp_values.size
+                nr_total = np.count_nonzero(DS['mask'])
+                if nr_total > 0:
+                    comp_loss = 1.0 - np.nansum(DS['completeness'][ind_mask], dtype=np.float64)/nr_total
+                    int_corr_mean = np.nansum(DS['intensity'][ind_mask], dtype=np.float64)/nr_total
                     logging.info("*********************************** comp_loss = {} *********************************************".format(comp_loss))
                     logging.info("*********************************** int_corr_mean = {} *********************************************".format(int_corr_mean))
+
             # save temporary output
             end = time.perf_counter()
             run_times.append(end-start)
