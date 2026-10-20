@@ -223,6 +223,71 @@ def _grid(value, name, tolerance_percent=1.0):
     return array
 
 
+def _normalize_translation_blocks(sparse, tolerance_percent=1.0):
+    """Return increasing translations without modifying caller-owned arrays.
+
+    Reverse complete pixel blocks for descending scans. Frame offsets remain
+    relative to each block; absolute translation offsets are rebuilt. Ascending
+    scans reuse their arrays. The tolerance is a percentage of the nominal step.
+    """
+    dtys = np.asarray(sparse['dtys'], dtype=np.float64)
+    if dtys.ndim != 1 or len(dtys) < 2 or not np.isfinite(dtys).all():
+        raise ValueError('dtys needs at least two finite coordinates.')
+    steps = np.diff(dtys)
+    if np.all(steps > 0):
+        _grid(dtys, 'dtys', tolerance_percent)
+        return sparse
+    elif np.all(steps < 0):
+        _grid(dtys[::-1], 'dtys', tolerance_percent)
+    else:
+        raise ValueError('Translation positions must be strictly monotonic.')
+
+    nr_dty = len(dtys)
+    offsets = _integer_array(sparse['dty_indices'], 'int64', 'dty_indices')
+    count = len(sparse['rows'])
+    if offsets.shape != (nr_dty,) or offsets[0] != 0:
+        raise ValueError('dty_indices must start at zero, one entry per dty')
+    ends = np.append(offsets[1:], count)
+    if np.any(offsets < 0) or np.any(ends < offsets) or np.any(ends > count):
+        raise ValueError('Invalid absolute dty offsets')
+    starts = _integer_array(sparse['nnzs_sum'], 'int64', 'nnzs_sum')
+    if starts.size == 0 or starts.size % nr_dty:
+        raise ValueError('nnzs_sum must contain every dty/rotation frame')
+    nr_rot = starts.size // nr_dty
+    matrix = starts.reshape(nr_dty, nr_rot)
+    sizes = ends - offsets
+    if (np.any(matrix[:, 0] != 0) or np.any(np.diff(matrix, axis=1) < 0)
+            or np.any(matrix < 0) or np.any(matrix > sizes[:, None])):
+        raise ValueError('Invalid relative frame offsets')
+    result = dict(sparse)
+    result['dtys'] = np.asarray(sparse['dtys'])[::-1].copy()
+    new_offsets = np.zeros(nr_dty, dtype=np.int64)
+    new_offsets[1:] = np.cumsum(sizes[::-1][:-1])
+    result['dty_indices'] = new_offsets
+    for key in ('rows', 'cols', 'intensities'):
+        source = np.asarray(sparse[key])
+        if source.ndim != 1 or len(source) != count:
+            raise ValueError('Sparse pixel arrays must have equal lengths')
+        target = np.empty_like(source)
+        for destination, original in enumerate(range(nr_dty - 1, -1, -1)):
+            begin = new_offsets[destination]
+            target[begin:begin + sizes[original]] = source[offsets[original]:ends[original]]
+        result[key] = target
+    for key in ('nnzs_sum', 'nnzs', 'rots', 'dty_positions', 'rot_angles'):
+        if key not in sparse:
+            continue
+        value = np.asarray(sparse[key])
+        if value.size != nr_dty * nr_rot:
+            raise ValueError('{} must contain one value per frame'.format(key))
+        result[key] = value.reshape(nr_dty, nr_rot)[::-1].copy().reshape(value.shape)
+    if 'rot_start_each_dty' in sparse:
+        value = np.asarray(sparse['rot_start_each_dty'])
+        if value.shape != (nr_dty,):
+            raise ValueError('rot_start_each_dty must contain one value per translation')
+        result['rot_start_each_dty'] = value[::-1].copy()
+    return result
+
+
 def _rotation_grid(value, tolerance):
     """Approximate measured angles by an endpoint-anchored uniform grid.
 
@@ -255,7 +320,8 @@ class ReconstructionGPU(object):
     """Own persistent sparse buffers and reusable scoring workspaces."""
 
     def __init__(self, sparse_cuda_dict, rot_angles, batch_size=8192,
-                 memory_fraction=0.9, rotation_tolerance_frames=0.05):
+                 memory_fraction=0.9, rotation_tolerance_frames=0.05,
+                 translation_tolerance_percent=1.0):
         """Upload one experimental dataset and compile its scoring kernels.
 
         Args:
@@ -270,6 +336,9 @@ class ReconstructionGPU(object):
             rotation_tolerance_frames (float): Maximum measured deviation from
                 the nominal grid, in frame intervals; defaults to 0.05.
                 Per-translation rotation origins are preserved, not re-centred.
+            translation_tolerance_percent (float): Maximum translation deviation
+                from the endpoint grid, as a percentage of one step; default 1.0.
+                Descending scans are reversed by complete translation blocks.
         Raises:
             MemoryError: If the data/workspace do not fit; no silent streaming.
             ValueError: For unsupported scan layouts or unsafe integer conversion.
@@ -288,7 +357,10 @@ class ReconstructionGPU(object):
         self.rot_angles, self.rotation_step_deg, self.rotation_residual_frames = _rotation_grid(
             rot_angles, rotation_tolerance_frames)
         self.rot_angles.setflags(write=False)
-        self.dtys = _grid(sparse_cuda_dict["dtys"], "dtys").copy()
+        sparse_cuda_dict = _normalize_translation_blocks(
+            sparse_cuda_dict, translation_tolerance_percent)
+        self.dtys = _grid(sparse_cuda_dict["dtys"], "dtys",
+                          translation_tolerance_percent).copy()
         self.dtys.setflags(write=False)
         self.nr_rot, self.nr_dty = len(self.rot_angles), len(self.dtys)
         offsets = _integer_array(sparse_cuda_dict["dty_indices"], "int64", "dty_indices")
@@ -964,6 +1036,8 @@ def _persistent_workflow(legacy, session):
     def register(sparse_cuda_dict, keys_to_delete=None, verbose=1):
         """Capture full sparse metadata without deleting caller-owned dictionary keys."""
         result = original_delete(dict(sparse_cuda_dict), keys_to_delete, verbose)
+        result = _normalize_translation_blocks(
+            result, session.options.get('translation_tolerance_percent', 1.0))
         session.sparse = result
         return result
 
@@ -983,7 +1057,8 @@ def fwd_recon_persistent(dset_file, phase_str, *args, **kwargs):
         phase_str (str): Phase name in its parameter file.
         *args: Remaining positional arguments of cuda_forward_recon.fwd_recon.
         **kwargs: All existing fwd_recon keywords, plus gpu_batch_size (8192),
-            gpu_memory_fraction (0.9), rotation_tolerance_frames (0.05), and
+            gpu_memory_fraction (0.9), rotation_tolerance_frames (0.05),
+            translation_tolerance_percent (1.0, percent of one step), and
             gpu_stats (optional dictionary populated with final upload counters).
     Returns:
         dict: Reconstructed DS, as returned by the original fwd_recon.
@@ -993,6 +1068,8 @@ def fwd_recon_persistent(dset_file, phase_str, *args, **kwargs):
         The input DS can be mutated, as in the original workflow. Sparse pixels
         must fit on one GPU; translation streaming is rejected. CPU preparation
         in existing helpers is retained. No imported module globals are patched.
+        Descending translations are normalized once before legacy preparation;
+        pixel arrays are copied blockwise and caller-owned arrays are unchanged.
         The root f2scan option applies to all scoring stages. Measured angles use
         the engine's nominal-grid approximation. CUDA validation is still required.
     """
@@ -1001,7 +1078,8 @@ def fwd_recon_persistent(dset_file, phase_str, *args, **kwargs):
     legacy = importlib.import_module("ImageD11.forward_model.cuda_forward_recon")
     options = dict(batch_size=kwargs.pop("gpu_batch_size", 8192),
                    memory_fraction=kwargs.pop("gpu_memory_fraction", 0.9),
-                   rotation_tolerance_frames=kwargs.pop("rotation_tolerance_frames", 0.05))
+                   rotation_tolerance_frames=kwargs.pop("rotation_tolerance_frames", 0.05),
+                   translation_tolerance_percent=kwargs.pop("translation_tolerance_percent", 1.0))
     stats = kwargs.pop("gpu_stats", None)
     if stats is not None and not isinstance(stats, dict):
         raise ValueError("gpu_stats must be a dictionary")
@@ -1148,7 +1226,8 @@ class run_fwd_recon(object):
             module_name (str): Conda command or absolute path on the cluster host.
             code_path (str, optional): Shared ImageD11 checkout root; defaults to this checkout.
             **kwargs: Existing fwd_recon options and, for persistent mode,
-                gpu_batch_size, gpu_memory_fraction and rotation_tolerance_frames.
+                gpu_batch_size, gpu_memory_fraction, rotation_tolerance_frames,
+                and translation_tolerance_percent (default 1.0 percent of a step).
                 Large numeric arrays are stored in a job-specific HDF5 file.
         Notes:
             Submit from a Linux host with sbatch and shared dataset/code paths.
@@ -1189,7 +1268,7 @@ class run_fwd_recon(object):
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                         and node.name == "fwd_recon")
         allowed = {getattr(arg, "arg", getattr(arg, "id", None)) for arg in function.args.args}
-        engine_options = {"gpu_batch_size", "gpu_memory_fraction", "rotation_tolerance_frames"}
+        engine_options = {"gpu_batch_size", "gpu_memory_fraction", "rotation_tolerance_frames", "translation_tolerance_percent"}
         if backend == "persistent":
             allowed.update(engine_options)
         invalid = set(kwargs) - allowed
