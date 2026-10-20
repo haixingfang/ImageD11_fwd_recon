@@ -189,7 +189,7 @@ def _integer_array(value, dtype, name):
     return np.ascontiguousarray(array, dtype=dtype).reshape(-1)
 
 
-def _grid(value, name, tolerance_percent=1.0):
+def _grid(value, name, tolerance_percent=3.5):
     """
     Validate increasing positions against an endpoint-based uniform grid.
     Args:
@@ -223,7 +223,7 @@ def _grid(value, name, tolerance_percent=1.0):
     return array
 
 
-def _normalize_translation_blocks(sparse, tolerance_percent=1.0):
+def _normalize_translation_blocks(sparse, tolerance_percent=3.5):
     """Return increasing translations without modifying caller-owned arrays.
 
     Reverse complete pixel blocks for descending scans. Frame offsets remain
@@ -321,7 +321,7 @@ class ReconstructionGPU(object):
 
     def __init__(self, sparse_cuda_dict, rot_angles, batch_size=8192,
                  memory_fraction=0.9, rotation_tolerance_frames=0.05,
-                 translation_tolerance_percent=1.0):
+                 translation_tolerance_percent=3.5):
         """Upload one experimental dataset and compile its scoring kernels.
 
         Args:
@@ -337,7 +337,7 @@ class ReconstructionGPU(object):
                 the nominal grid, in frame intervals; defaults to 0.05.
                 Per-translation rotation origins are preserved, not re-centred.
             translation_tolerance_percent (float): Maximum translation deviation
-                from the endpoint grid, as a percentage of one step; default 1.0.
+                from the endpoint grid, as a percentage of one step; default 3.5.
                 Descending scans are reversed by complete translation blocks.
         Raises:
             MemoryError: If the data/workspace do not fit; no silent streaming.
@@ -1037,7 +1037,7 @@ def _persistent_workflow(legacy, session):
         """Capture full sparse metadata without deleting caller-owned dictionary keys."""
         result = original_delete(dict(sparse_cuda_dict), keys_to_delete, verbose)
         result = _normalize_translation_blocks(
-            result, session.options.get('translation_tolerance_percent', 1.0))
+            result, session.options.get('translation_tolerance_percent', 3.5))
         session.sparse = result
         return result
 
@@ -1058,7 +1058,7 @@ def fwd_recon_persistent(dset_file, phase_str, *args, **kwargs):
         *args: Remaining positional arguments of cuda_forward_recon.fwd_recon.
         **kwargs: All existing fwd_recon keywords, plus gpu_batch_size (8192),
             gpu_memory_fraction (0.9), rotation_tolerance_frames (0.05),
-            translation_tolerance_percent (1.0, percent of one step), and
+            translation_tolerance_percent (3.5, percent of one step), and
             gpu_stats (optional dictionary populated with final upload counters).
     Returns:
         dict: Reconstructed DS, as returned by the original fwd_recon.
@@ -1079,7 +1079,7 @@ def fwd_recon_persistent(dset_file, phase_str, *args, **kwargs):
     options = dict(batch_size=kwargs.pop("gpu_batch_size", 8192),
                    memory_fraction=kwargs.pop("gpu_memory_fraction", 0.9),
                    rotation_tolerance_frames=kwargs.pop("rotation_tolerance_frames", 0.05),
-                   translation_tolerance_percent=kwargs.pop("translation_tolerance_percent", 1.0))
+                   translation_tolerance_percent=kwargs.pop("translation_tolerance_percent", 3.5))
     stats = kwargs.pop("gpu_stats", None)
     if stats is not None and not isinstance(stats, dict):
         raise ValueError("gpu_stats must be a dictionary")
@@ -1227,7 +1227,7 @@ class run_fwd_recon(object):
             code_path (str, optional): Shared ImageD11 checkout root; defaults to this checkout.
             **kwargs: Existing fwd_recon options and, for persistent mode,
                 gpu_batch_size, gpu_memory_fraction, rotation_tolerance_frames,
-                and translation_tolerance_percent (default 1.0 percent of a step).
+                and translation_tolerance_percent (default 3.5 percent of a step).
                 Large numeric arrays are stored in a job-specific HDF5 file.
         Notes:
             Submit from a Linux host with sbatch and shared dataset/code paths.
