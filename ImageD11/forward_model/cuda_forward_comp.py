@@ -1122,7 +1122,8 @@ class ForwardComp:
         # )
 
         # new launch: 1 block = 1 voxel
-        block_size = min(64, nr_Us)
+        # block_size = min(64, nr_Us) # it is unsafe when nr_Us < 32
+        block_size = 64
         grid_size = nr_voxel
         self.kernel_voxel(
             d_voxel_list, d_Us, d_S, d_Bs, self.d_hkl, self.d_hkls_sf, self.d_hkls_weight,

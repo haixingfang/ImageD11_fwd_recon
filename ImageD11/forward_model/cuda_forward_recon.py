@@ -410,17 +410,33 @@ __device__ void Forward_Gt_match(float const *pos, float const *U, float const *
                     Out[0] += 1; // Nr_simu
                     
                     // find rotation angle (i.e. projection) indices
-                    proj_ind_start = round((rot-rot_angles_temp[0]-rot_step/2)/rot_step);
-                    if (proj_ind_start<N_extra){
-                        proj_ind_start = N_extra;
-                    }
-                    if (proj_ind_start>nr_rot_temp-N_extra){
-                        proj_ind_start = nr_rot_temp-N_extra-1;
-                    }
-                    
+                    // proj_ind_start = round((rot-rot_angles_temp[0]-rot_step/2)/rot_step);
+                    // if (proj_ind_start<N_extra){
+                    //    proj_ind_start = N_extra;
+                    // }
+                    // if (proj_ind_start>nr_rot_temp-N_extra){
+                    //    proj_ind_start = nr_rot_temp-N_extra-1;
+                    //}
                     // find StartInd and EndInd to look for corresponding experimental peaks
-                    StartInd = omega_indices[proj_ind_start-N_extra];
-                    EndInd = omega_indices[proj_ind_start+N_extra];
+                    // StartInd = omega_indices[proj_ind_start-N_extra];
+                    // EndInd = omega_indices[proj_ind_start+N_extra];
+
+                    // Locate the omega bin containing the predicted rotation.
+                    proj_ind_start = (int)floorf((rot - rot_angles_temp[0])/rot_step + 0.5f);
+                    // Search the central bin and N_extra bins on each side.
+                    int first_bin = proj_ind_start - N_extra;
+                    int end_bin = proj_ind_start + N_extra + 1;
+                    if (first_bin < 0) {
+                        first_bin = 0;
+                    }
+                    if (end_bin > nr_rot_temp) {
+                        end_bin = nr_rot_temp;
+                    }
+                    if (first_bin >= end_bin) {
+                        continue;
+                    }
+                    StartInd = omega_indices[first_bin];
+                    EndInd = omega_indices[end_bin];
 
                     // linear search
                     bool matched = false;
@@ -1243,6 +1259,20 @@ def convert_pxy2sxy(pxy, pixelsize=(1,1), dim=(299,299), is_um_by_default=True):
         return np.squeeze(sxyz)
 
 
+def _remaining_indexer_orientations(candidates, tested):
+    """Keep unique untested matrices in input order, rounded to six decimals."""
+    candidates = np.asarray(candidates).reshape(-1, 3, 3)
+    tested = np.asarray(tested).reshape(-1, 3, 3)
+    seen = set(tuple(row) for row in np.round(tested.reshape(-1, 9), 6))
+    keep = []
+    for i, row in enumerate(np.round(candidates.reshape(-1, 9), 6)):
+        key = tuple(row)
+        if key not in seen:
+            seen.add(key)
+            keep.append(i)
+    return candidates[np.asarray(keep, dtype=int)]
+
+    
 def generate_seeding_points(mask, dmin, plot_flag=False, verbose=1, center_bias=0.4):
     """
     Generate seeding points biased toward the center using distance transform + FPS
@@ -1252,9 +1282,9 @@ def generate_seeding_points(mask, dmin, plot_flag=False, verbose=1, center_bias=
         plot_flag (bool): plot result (2D only)
         verbose (int): verbosity level
         center_bias (float): strength of center bias
-                            0.0 → pure uniform FPS
-                            0.3-0.4 → mild center bias (recommended)
-                            1.0 → strong center bias
+                            0.0 â†’ pure uniform FPS
+                            0.3-0.4 â†’ mild center bias (recommended)
+                            1.0 â†’ strong center bias
     Returns:
         seed_list (numpy array): indices of generated points
     """
@@ -1282,7 +1312,7 @@ def generate_seeding_points(mask, dmin, plot_flag=False, verbose=1, center_bias=
     if verbose >= 1:
         logging.info("Generating ~{} centered points with dmin = {}".format(n_points, dmin))
 
-    # Normalize center distance (0–1)
+    # Normalize center distance (0â€“1)
     dist_values = dist_map[valid_mask]
     dist_norm = dist_values / np.max(dist_values)
 
@@ -2272,6 +2302,9 @@ def fwd_Gt_match_for_one_position(dset_file, phase_str, cf_strong, Us, pos = Non
     
     cf_sum_intensity = cf_strong.sum_intensity[sorted_indices]
 
+    omega_edges = np.concatenate((rot_angles - rot_step/2, [rot_angles[-1] + rot_step/2]))
+    omega_indices = np.searchsorted(cf_omega, omega_edges, side='left').astype(np.int64)
+    """
     omega_indices = [0,]
     for rot_angle in rot_angles:
         bin_start = rot_angle-rot_step/2
@@ -2280,6 +2313,7 @@ def fwd_Gt_match_for_one_position(dset_file, phase_str, cf_strong, Us, pos = Non
         end_idx = np.searchsorted(cf_omega, bin_end, side='right') - 1
         omega_indices.append(end_idx)
     omega_indices = np.asarray(omega_indices, dtype = 'int64')
+    """
    
     # check whether the sparse pixel data can be fit to the gpu memory
     _, total_memory = cuda.mem_get_info()
@@ -2333,6 +2367,9 @@ def fwd_Gt_match_for_one_position(dset_file, phase_str, cf_strong, Us, pos = Non
                 # update omega_indices
                 rot_angles_temp = np.arange(cf_omega_temp.min(), cf_omega_temp.max()+rot_step, rot_step)
                 nr_rot_temp = rot_angles_temp.shape[0]
+                omega_edges_temp = np.concatenate((rot_angles_temp - rot_step/2, [rot_angles_temp[-1] + rot_step/2]))
+                omega_indices = np.searchsorted(cf_omega_temp, omega_edges_temp, side='left').astype(np.int64)
+                """
                 omega_indices = [0,]
                 for rot_angle in rot_angles_temp:
                     bin_start = rot_angle-rot_step/2
@@ -2341,6 +2378,7 @@ def fwd_Gt_match_for_one_position(dset_file, phase_str, cf_strong, Us, pos = Non
                     end_idx = np.searchsorted(cf_omega_temp, bin_end, side='right') - 1
                     omega_indices.append(end_idx)
                 omega_indices = np.asarray(omega_indices, dtype = 'int64')
+                """
 
                 param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
                          p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
@@ -2789,7 +2827,7 @@ def combine_2grainmaps(grainmap_file, grainmap_file_fwd, crystal_system, min_mis
 
 def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None, y0 = 0, is_um_by_default = True,
               int_factor = 100.0, tol_pixel = 0.5, thres_comp_frac=0.2, SF_normalized=None, ds_tol = 0.005, thres_int = None, OR = None, dmins = None, minComp = 0.45,
-              TrustComp = 0.95, chunk_size_for_recon = 512, intensity_drop_off = 0.99, Nr_to_select = 500, merge_flag = False, max_points_per_iter=500, min_misori = 3.0,
+              TrustComp = 0.95, chunk_size_for_recon = 512, intensity_drop_off = 0.99, Nr_to_select = 500, merge_flag = False, max_points_per_iter=200, min_misori = 3.0,
               OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan=False,
               twin_recon=False, plot_flag = False, niter_for_last_run = 2, verbose=0):
     """
@@ -3223,7 +3261,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
 
 def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None, y0 = 0, pxy=None,
                        is_um_by_default = True, int_factor = 100.0, tol_pixel = 0.5, hkls_sf = None, ds_tol = 0.005, OR = None, dmin = 3, minComp = 0.45, TrustComp = 0.95, chunk_size_for_recon = 512, intensity_drop_off = 0.99,
-                       Nr_to_select = 500, merge_flag = False, max_points_per_iter = 500, min_misori = 3.0, OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None,
+                       Nr_to_select = 500, merge_flag = False, max_points_per_iter = 200, min_misori = 3.0, OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None,
                        cuda_peakfile = 'sparse_cuda.h5', f2scan=False, twin_recon = False, plot_flag = False, verbose=0):
     """
     final run by generating points within voxels with completeness values below thres_comp_frac (0.2 by default) of voxels
@@ -3475,7 +3513,7 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
             # print("**************************** iter {} *******************************".format(k))             
             if sparse_cuda_dict['rows'].shape[0] > 2e8 and mask.shape[1] > 500:
                 target_nr_voxels = int(100000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 300*300 pixels
-                half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
+                half_size = max(20, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
                 voxel_mask = cuda_forward_calc.get_regional_voxel_mask(mask[np.newaxis, :, :], (0, int(pxy[j, 0]), int(pxy[j, 1])), (0, half_size, half_size))
                 if verbose >= 0:
                     logging.info("Use half_size of {} pixels to limit the regional indexing...".format(half_size))
@@ -3583,7 +3621,7 @@ class run_fwd_recon:
         "intensity_drop_off": kwargs.get("intensity_drop_off", 0.99),       # intensity_drop_off (float): intensity drop-off value to control the indexing together with the completeness
         "Nr_to_select": kwargs.get("Nr_to_select", 500),                    # Nr_to_select (int): number of the top orientation to be selected as candidates, 500 by default
         "merge_flag": kwargs.get("merge_flag", False),                      # merge_flag (bool): flag for merging voxels with similar orientation to update grain labels
-        "max_points_per_iter": kwargs.get("max_points_per_iter", 500),      # max_points_per_iter (int): maximum number of seed points allowed for each iteration
+        "max_points_per_iter": kwargs.get("max_points_per_iter", 200),      # max_points_per_iter (int): maximum number of seed points allowed for each iteration
         "min_misori": kwargs.get("min_misori", 3.0),                        # min_misori (float): minimum misorientation to identify different grains [deg]
         "OR_nr": kwargs.get("OR_nr", 8),                                    # OR_nr (int): nr input for ori_local_sampling, 8 by default to give 730 orientations
         "OR_gridsize": kwargs.get("OR_gridsize", 0.002),                    # OR_gridsize (float): gridsize input for ori_local_sampling, 0.002 by default
@@ -3682,16 +3720,18 @@ date""".format(
                       dmins = self.dmins, phase_id = self.phase_id, minComp = self.minComp, **self.args)
 
 
-def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_strong_frac = 0.99, cf_strong_dstol = 0.004, tol_comps = [0.9, 0.8, 0.7, 0.6],
-                tol_angles = [0.5, 1.5, 2.5], DS = None, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None,
+def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_strong_frac = 0.99, cf_strong_dstol = 0.004, tol_comps = [0.9, 0.8, 0.7],
+                tol_angles = [0.25, 0.5, 1.0, 1.5], DS = None, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None,
                 y0 = 0, is_um_by_default = True, tol_pixel = 0.5, SF_normalized = None,
                 ds_tol = 0.005, thres_int = None, thres_comp_frac = 0.2, OR = None, chunk_size_for_recon = 512, minComp = 0.7, intensity_drop_off = 0.99, Nr_to_select = 500, merge_flag = False, min_misori = 3.0,
                 OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5',
-                f2scan = False, twin_recon = False, max_points_per_iter = 500, plot_flag = False, niter_for_last_run = 1, verbose=0):
+                f2scan = False, twin_recon = False, max_points_per_iter = 200, plot_flag = False, niter_for_last_run = 1, verbose=0):
     """
     Iteratively testing top G-vector matched orientations by computing completeness for their local sampled orientations
-    Test candidates fulfill tol_comps and tol_angles in the order of loosing tolerances
+    Loop over completeness thresholds, then angular tolerances, in the supplied order
     calls cuda code in cuda_forward_comp.py
+    Parent candidates are unique after rounding their matrices to six decimals.
+    Selected parents are removed from the pool before local sampling.
     Args:
         dset_file (str): dataset file name
         phase_str (str): phase name
@@ -3699,8 +3739,8 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         cf_4d_flag (bool): True for using cf_4d; False for using cf_2d
         cf_strong_frac (float): accumulated fraction of peak intensities for filtering [-]
         cf_strong_dstol (float): ds tolerance around theoritical ds values for filtering [angstrom^-1]
-        tol_comps (list): list of completeness values to say "matched" for G-vectors, [0.9, 0.8, 0.7, 0.6] by default
-        tol_angles (list): list of angle tolerances to say "matched" for G-vectors, [0.5, 1.5, 2.5] degrees by default [deg]
+        tol_comps (list): list of completeness values to say "matched" for G-vectors, [0.9, 0.8, 0.7] by default
+        tol_angles (list): list of angle tolerances to say "matched" for G-vectors, [0.25, 0.5, 1.0, 1.5] degrees by default [deg]
         DS (dict): dictionary grain map, contain 'U', 'B', 'labels', 'completeness', 'intensity'
         sample_mask_file (str): Sample mask filename excluding the analysis path, default looking for sample_mask.edf
         phase_id (int): 0, 1, 2, empty is -1
@@ -3765,6 +3805,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         logging.info("Loading sample mask from {}".format(sample_mask_file))
     # read sample mask and estimate the sample maximum radius
     mask = fabio.open(sample_mask_file).data
+    mask = np.rot90(mask) # needs 90 deg rotation to match reconstructed map
     mask_ind = np.argwhere(mask)
     if is_um_by_default:
         Rmax = voxel_size/1000*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2 # sample radius [mm]
@@ -3850,7 +3891,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
     fwd_Gt_match, ind_sort = fwd_Gt_match_for_one_position(dset_file, phase_str, cf_strong, OR['U'], pos = None, dsmax = dsmax, y0 = y0, is_um_by_default = is_um_by_default,
                                                            ang_threshold = tol_angles[0], dty_middle = dty_middle, max_grid_dim = max_grid_dim, plot_flag = plot_flag, verbose=verbose)
     if verbose >= 0:
-        completeness_values = [0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85]
+        completeness_values = [0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.90]
         Nr_above = []
         for c in completeness_values:
             Nr_above.append(np.where(fwd_Gt_match[:,2]>c)[0].shape[0])
@@ -3862,74 +3903,124 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
 
     print("Got tol_comps: {}".format(tol_comps))
     print("Got tol_angles: {}".format(tol_angles))
-    U_rest = OR['U']
     U_match_tested = np.empty((0, 3, 3))
+    U_rest = _remaining_indexer_orientations(OR['U'], U_match_tested)
     run_times = []
-    stop_flag = False
     for i, tol_comp in enumerate(tol_comps):
-        if stop_flag:
+        if len(U_rest) == 0:
             break
         for j, tol_angle in enumerate(tol_angles):
-            if stop_flag:
+            if len(U_rest) == 0:
                 break
             print("******************************* iteration ({}*{})/({}*{}): tol_comp = {}, tol_angle = {} deg **************************************".format(i, j, tol_comps.shape[0], tol_angles.shape[0], tol_comp, tol_angle))
             # fwd_Gt (numpy array): completeness array, N*14 [Nr_simu, Nr_inter, Completeness, int_corr, ang_sum, U orientations containing 9 elements]
             fwd_Gt_match, ind_sort = fwd_Gt_match_for_one_position(dset_file, phase_str, cf_strong, U_rest, pos = None, dsmax = dsmax, y0 = y0, is_um_by_default = is_um_by_default,
-                                                                   ang_threshold = tol_angle, dty_middle = dty_middle, max_grid_dim = max_grid_dim, plot_flag = plot_flag, verbose=verbose)
+                                                               ang_threshold = tol_angle, dty_middle = dty_middle, max_grid_dim = max_grid_dim, plot_flag = plot_flag, verbose=verbose)
             values = fwd_Gt_match[:, 2]
             values_asc = values[::-1]
             idx_asc = np.searchsorted(values_asc, tol_comp, side='left')
             # convert back to original indices
-            indices = len(values) - 1 - idx_asc
+            indices = len(values) - idx_asc
             if indices > 0:
                 if indices > max_points_per_iter:
                     logging.info("Found {} candidates".format(indices))
                     indices = max_points_per_iter
-                    logging.info("You have reached the maximum allowed {} candidates to be tested in any iteration, after which fwd_recon_G will be finished followed by a possible fwd_recon_last_run".format(max_points_per_iter))
-                    stop_flag = True
+                    logging.info("You have reached the maximum allowed {} candidates to be tested in any iteration, therefore the number of orientations is capped".format(max_points_per_iter))
                 U_sorted = U_rest[ind_sort,:,:]
                 U_match = U_sorted[0:indices, :, :]
                 U_match_tested = np.concatenate([U_match_tested, U_match], axis=0)
     
                 # update U_rest
-                U_rest = cuda_forward_calc.find_diff_array(U_rest, U_match_tested, decimals = 6)
+                U_rest = _remaining_indexer_orientations(U_rest, U_match)
                 print("Found {} candidates, meaning {} will have been tested and there will be {} orientations left in the pool".format(U_match.shape[0], U_match_tested.shape[0], U_rest.shape[0]))
 
                 # iterative reconstruction
                 start = time.perf_counter()
                 # generate candidates
-                OR_all_candidates = ori_local_sampling_for_U_list(U_match, nr=OR_nr, gridsize=OR_gridsize)
+                OR_all_candidates = ori_local_sampling_for_U_list(U_match, nr=OR_nr, gridsize=OR_gridsize, chunk_size=U_match.shape[0])
                 
                 nr_Us = OR_all_candidates['len']
                 max_iter = int(np.ceil(nr_Us / chunk_size_for_recon))
                 if verbose >= 0:
                     logging.info("Computing iteration {}*{} with {} candidates, got {} local sampled orientations in total to be computed in {} iterations.".format(i, j, U_match.shape[0], nr_Us, max_iter))
                 for k in range(max_iter):
+                    if verbose >= 0:
+                        logging.info("***************** Iter no. {} / {} *****************".format(k, max_iter))
                     start_idx = k * chunk_size_for_recon
                     end_idx = min((k + 1) * chunk_size_for_recon, nr_Us)
                     Us_test = OR_all_candidates['U'][start_idx:end_idx,:,:]
                     if sparse_cuda_dict['rows'].shape[0] > 2e8 and mask.shape[1] > 500:
-                        stride = int(mask.shape[1]/50)
-                        voxel_mask_coarse = np.zeros_like(mask, dtype=bool)
-                        voxel_mask_coarse[::stride, ::stride] = mask[::stride, ::stride]
-                        voxel_mask_coarse = voxel_mask_coarse[np.newaxis, :, :]
-                        # find out the diffraction position roughly
-                        DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
+                        # hard coded parameters
+                        coarse_step = min(20, int(mask.shape[1]/50))
+                        min_coarse_comp = 0.3
+                        min_matched_reflections = 10
+                        tile_size = (mask.shape[1] + 1) // 2
+                        region_half_size = 20
+                        #target_nr_voxels = int(100000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 300*300 pixels
+                        #region_half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
+                        
+                        sample_mask = np.asarray(mask, dtype=bool)
+                        if sample_mask.ndim == 2:
+                            sample_mask = sample_mask[np.newaxis, :, :]
+                        voxel_mask_coarse = np.zeros_like(sample_mask, dtype=bool)
+                        voxel_mask_coarse[:, ::coarse_step, ::coarse_step] = (sample_mask[:, ::coarse_step, ::coarse_step])
+                        # find out the diffraction position
+                        if np.any(voxel_mask_coarse):
+                            DS, coarse_result = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
                                                                        voxel_mask = voxel_mask_coarse, is_um_by_default=is_um_by_default,
                                                                        sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
                                                                        sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
-                        comp = np.where(fwd_voxel[:, 5] > 0, fwd_voxel[:, 6]/fwd_voxel[:, 5], -np.inf)
-                        best_voxel = fwd_voxel[np.argmax(comp)]
-                        seed_index = (int(best_voxel[2]), int(best_voxel[1]), int(best_voxel[0]))  # z, y, x
-                        target_nr_voxels = int(100000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 300*300 pixels
-                        half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
-                        voxel_mask = cuda_forward_calc.get_regional_voxel_mask(mask[np.newaxis, :, :], seed_index, (0, half_size, half_size))
-                        if verbose >= 0:
-                            logging.info("Use half_size of {} pixels to limit the regional indexing...".format(half_size))
+                        else:
+                            coarse_result = None
+                        voxel_mask = np.zeros_like(sample_mask, dtype=bool)
+                        seeds = []
+                        if coarse_result is not None and len(coarse_result):
+                            completeness = np.full(len(coarse_result), -np.inf)
+                            valid = (np.isfinite(coarse_result[:, 5]) & np.isfinite(coarse_result[:, 6]) & (coarse_result[:, 5] > 0))
+                            completeness[valid] = (coarse_result[valid, 6] / coarse_result[valid, 5])
+                            candidates = np.flatnonzero((completeness >= min_coarse_comp) & (coarse_result[:, 6] >= min_matched_reflections))
+                            order = candidates[np.argsort(-completeness[candidates])]
+                            for row_index in order:
+                                seed = coarse_result[row_index, [2, 1, 0]].astype(int)
+                                z, y, x = seed
+                                if voxel_mask[z, y, x]:
+                                    continue
+                                seeds.append(seed)
+                                y_start = max(0, y - region_half_size)
+                                y_stop = min(sample_mask.shape[1], y + region_half_size + 1)
+                                x_start = max(0, x - region_half_size)
+                                x_stop = min(sample_mask.shape[2], x + region_half_size + 1)
+                                voxel_mask[z, y_start:y_stop, x_start:x_stop] = True      
+                            voxel_mask &= sample_mask
+
+                        if not np.any(voxel_mask):
+                            logging.info("No reliable coarse region found; using the full sample mask.")
+                            voxel_mask = sample_mask.copy()
+                        logging.info("Selected {} coarse seeds covering {} voxels.".format(len(seeds), np.count_nonzero(voxel_mask)))
+
+                        # reconstruction with specificied voxel mask
+                        tile_mask = np.zeros_like(sample_mask, dtype=bool)
+                        for z in range(sample_mask.shape[0]):
+                            for y_start in range(0, sample_mask.shape[1], tile_size):
+                                y_stop = min(y_start + tile_size, sample_mask.shape[1])
+                                for x_start in range(0, sample_mask.shape[2], tile_size):
+                                    x_stop = min(x_start + tile_size, sample_mask.shape[2])
+                                    region = (slice(z, z + 1),slice(y_start, y_stop),slice(x_start, x_stop))
+                                    if not np.any(voxel_mask[region]):
+                                        continue
+                                    tile_mask[region] = voxel_mask[region]
+                                    DS, tile_result = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS,
+                                                                        dsmax=dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf,
+                                                                        y0=y0, is_um_by_default=is_um_by_default,
+                                                                        sparse_cuda_dict=sparse_cuda_dict,
+                                                                        intensity_drop_off=intensity_drop_off,
+                                                                        sample_mask_file=sample_mask_file,
+                                                                        voxel_mask=tile_mask,
+                                                                        f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
+                                    tile_mask[region] = False
                     else:
-                        voxel_mask = None
-                    DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
-                                                                   voxel_mask = voxel_mask, is_um_by_default=is_um_by_default,
+                        DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
+                                                                   voxel_mask = None, is_um_by_default=is_um_by_default,
                                                                    sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
                                                                    sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
                 if verbose >= 0:
@@ -3975,10 +4066,14 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         logging.info("**********************************************************************")
         logging.info("**********************************************************************")
         logging.info("I am asked to run {} times with fwd_recon_last_run".format(niter_for_last_run))
+        OR_rest = {'U': U_rest, 'len': len(U_rest)}
         for i in range(niter_for_last_run):
+            if OR_rest['len'] == 0:
+                logging.info("No remaining orientations; skipping the final runs.")
+                break
             start = time.perf_counter()
             DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin, dsmax = dsmax,
-                            y0 = y0, is_um_by_default = is_um_by_default, tol_pixel = tol_pixel, OR = OR, dmin = dmin, minComp = minComp, chunk_size_for_recon = chunk_size_for_recon, max_points_per_iter = max_points_per_iter, hkls_sf = hkls_sf,
+                            y0 = y0, is_um_by_default = is_um_by_default, tol_pixel = tol_pixel, OR = OR_rest, dmin = dmin, minComp = minComp, chunk_size_for_recon = chunk_size_for_recon, max_points_per_iter = max_points_per_iter, hkls_sf = hkls_sf,
                             intensity_drop_off = intensity_drop_off, Nr_to_select = Nr_to_select, merge_flag = merge_flag, min_misori = min_misori, OR_nr = OR_nr, OR_gridsize = OR_gridsize,
                             max_grid_dim = max_grid_dim, chunk_size = chunk_size, sparse_cuda_dict = sparse_cuda_dict, cuda_peakfile = cuda_peakfile, f2scan = f2scan, twin_recon = twin_recon, plot_flag = plot_flag, verbose=verbose)
             end = time.perf_counter()
@@ -4046,8 +4141,8 @@ class run_fwd_recon_G:
     4) when execution time gets long for large sample with many peaks (> 10 billion), please consider set a small value for max_points_per_iter (e.g. = 100) to avoid not able to save output timely
     5) Also consider to pre-filter peaks and save the sparse_cuda_dict as a different h5 name, such as sparse_cuda_filtered.h5, if there are too many peaks
     """
-    def __init__(self, wkdir, phase_str=None, cf_4d_flag = False, cf_strong_frac = 0.99, cf_strong_dstol = 0.004, tol_comps = [0.9, 0.8, 0.7, 0.6],
-                 tol_angles = [0.5, 1.5, 2.5], dsmin=None, dsmax=None, y0=0, is_um_by_default=True, phase_id=0, minComp=0.45, use_cluster=True,
+    def __init__(self, wkdir, phase_str=None, cf_4d_flag = False, cf_strong_frac = 0.99, cf_strong_dstol = 0.004, tol_comps = [0.9, 0.8, 0.7],
+                 tol_angles = [0.25, 0.5, 1.0, 1.5], dsmin=None, dsmax=None, y0=0, is_um_by_default=True, phase_id=0, minComp=0.45, use_cluster=True,
                  cpu_memory=350, script_name="fwd_recon_G_slurm.sh", **kwargs):
         """
         Args:
@@ -4056,8 +4151,8 @@ class run_fwd_recon_G:
             cf_4d_flag (bool): True for using cf_4d; False for using cf_2d
             cf_strong_frac (float): accumulated fraction of peak intensities for filtering [-]
             cf_strong_dstol (float): ds tolerance around theoritical ds values for filtering [angstrom^-1]
-            tol_comps (list): list of completeness values to say "matched" for G-vectors, [0.9, 0.8, 0.7, 0.6] by default
-            tol_angles (list): list of angle tolerances to say "matched" for G-vectors, [0.5, 1.5, 2.5] degrees by default [deg]
+            tol_comps (list): list of completeness values to say "matched" for G-vectors, [0.9, 0.8, 0.7] by default
+            tol_angles (list): list of angle tolerances to say "matched" for G-vectors, [0.25, 0.5, 1.0, 1.5] degrees by default [deg]
             dsmin (float): minimum d-star [angstrom^-1]
             dsmax (float): maximum d-start [angstrom^-1]
             y0 (float): shift of center-of-rotation in microns
@@ -4120,7 +4215,7 @@ class run_fwd_recon_G:
         "intensity_drop_off": kwargs.get("intensity_drop_off", 0.99),       # intensity_drop_off (float): intensity drop-off value to control the indexing together with the completeness
         "Nr_to_select": kwargs.get("Nr_to_select", 500),                    # Nr_to_select (int): number of the top orientation to be selected as candidates, 500 by default
         "merge_flag": kwargs.get("merge_flag", False),                      # merge_flag (bool): flag for merging voxels with similar orientation to update grain labels
-        "max_points_per_iter": kwargs.get("max_points_per_iter", 500),      # max_points_per_iter (int): maximum number of seed points allowed for each iteration
+        "max_points_per_iter": kwargs.get("max_points_per_iter", 200),      # max_points_per_iter (int): maximum number of seed points allowed for each iteration
         "min_misori": kwargs.get("min_misori", 3.0),                        # min_misori (float): minimum misorientation to identify different grains [deg]
         "OR_nr": kwargs.get("OR_nr", 8),                                    # OR_nr (int): nr input for ori_local_sampling, 8 by default to give 730 orientations
         "OR_gridsize": kwargs.get("OR_gridsize", 0.002),                    # OR_gridsize (float): gridsize input for ori_local_sampling, 0.002 by default
@@ -4229,11 +4324,15 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                       rings_for_gen = [0, 1, 2, 3], rings_for_scoring = [0, 1, 2, 3, 4, 5], DS = None, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None,
                       y0 = 0, is_um_by_default = True, tol_pixel = 0.5, SF_normalized = None, ds_tol = 0.005, thres_int = None, thres_comp_frac = 0.2, OR = None, chunk_size_for_recon = 512, minComp = 0.7,
                       intensity_drop_off = 0.99, Nr_to_select = 500, merge_flag = False, min_misori = 3.0, OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50,
-                      sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, twin_recon = False, max_points_per_iter = 500, plot_flag = False, niter_for_last_run = 1, verbose=0):
+                      sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, twin_recon = False, max_points_per_iter = 200, plot_flag = False, niter_for_last_run = 1, verbose=0):
     """
     Generate orientation candidates based on ImageD11.indexing.indexer_from_colfile
     Then computing completeness for their local sampled orientations
     calls cuda code in cuda_forward_comp.py
+    Loop over hkl_tols, then fracs. Carry untested candidates between combinations.
+    Exclude tested parent matrices using equality after rounding to six decimals.
+    Final runs use the global OR and remaining generated candidates, excluding
+    tested parents. Repeated final runs reuse this remaining pool.
     Args:
         dset_file (str): dataset file name
         phase_str (str): phase name
@@ -4259,7 +4358,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         ds_tol (float): ds tolerance to filter sparse pixels
         thres_int (float): intensity threshold
         thres_comp_frac (float): fraction of completeness voxels to find the critical completeness value, 0.2 by default
-        OR (dict): orientation list
+        OR (dict): global orientation list for final runs, combined with untested indexer candidates
         chunk_size_for_recon (int): chunk size of orientations calling cuda_forward_comp.ds_fwd_voxel, 1024 maximum
         minComp (float): minimum completeness value measured by number of matched G-vectors, 0.7 by default
         intensity_drop_off (float): intensity drop-off value to control the indexing together with the completeness,
@@ -4275,13 +4374,16 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         cuda_peakfile (str): cuda peaks filename excluding the analysis path
         f2scan (bool): data collected by f2scan macro or not
         twin_recon (bool): consider the hkls_weight or not
-        max_points_per_iter (int): maximum number of seed points allowed for each iteration
+        max_points_per_iter (int): maximum parent candidates per tolerance combination; also limits seed points in final runs
         niter_for_last_run (int): number of iterations to try fwd_recon_last_run
         plot_flag (bool): flag to plot the DS grain map
         verbose (int): 0, 1 or 2, verbose level
     Returns:
         DS (dict): reconstructed grain map, contain 'U', 'B', 'labels', 'completeness', 'intensity', 'nuniq', 'ipf_x', 'ipf_y', 'ipf_z', 'phase_ids', 'UB', 'UBI', 'unitcell'
     """
+    if int(max_points_per_iter) != max_points_per_iter or max_points_per_iter < 1:
+        raise ValueError("max_points_per_iter must be a positive integer")
+    max_points_per_iter = int(max_points_per_iter)
     try:
         import ImageD11.grain
         import ImageD11.indexing
@@ -4316,6 +4418,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         logging.info("Loading sample mask from {}".format(sample_mask_file))
     # read sample mask and estimate the sample maximum radius
     mask = fabio.open(sample_mask_file).data
+    mask = np.rot90(mask) # needs 90 deg rotation to match reconstructed map
     mask_ind = np.argwhere(mask)
     if is_um_by_default:
         Rmax = voxel_size/1000*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2 # sample radius [mm] 
@@ -4325,14 +4428,14 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
 
     # automatically to load the last *DS.h5
     if DS is None:
-        DS_tempG_file = os.path.join(ds.analysispath, 'DS_tempG_{}.h5'.format(phase_str))
-        if os.path.exists(DS_tempG_file):
-            DS = io.read_h5_file(DS_tempG_file)
-            print("{} has been loaded as starting point ...".format(DS_tempG_file))
+        DS_tempI_file = os.path.join(ds.analysispath, 'DS_tempI_{}.h5'.format(phase_str))
+        if os.path.exists(DS_tempI_file):
+            DS = io.read_h5_file(DS_tempI_file)
+            print("{} has been loaded as starting point ...".format(DS_tempI_file))
         else:
-            print("{} not found; Start from scratch ...".format(DS_tempG_file))
+            print("{} not found; Start from scratch ...".format(DS_tempI_file))
     else:
-        print("Note: I did not check any existing *DS_tempG.h5 for autoloading because I will use the input DS to start")
+        print("Note: I did not check any existing *DS_tempI.h5 for autoloading because I will use the input DS to start")
     
     if DS is not None:
         # also update voxel_lis columns corresponding to completeness and int_corr
@@ -4418,103 +4521,153 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         ax.set_ylabel("eta")
         plt.show()
 
-    grains, indexer = utils.do_index(cf=cf_strong,
-                                 unitcell=ucell,
-                                 dstol=ds_tol,
-                                 forgen=rings_for_gen,
-                                 foridx=rings_for_scoring,
-                                 hkl_tols=hkl_tols,
-                                 fracs=fracs,
-                                 cosine_tol=cosine_tol,
-                                 max_grains=1000)
-    for ginc, g in enumerate(grains):
-        g.gid = ginc
-    print('Found {} grains from indexer!'.format(len(grains)))
-
-    # iterative reconstruction by testing local sampled orientations around top candidates ranked by their matched G vectors with cf g-vectors
-    # fwd_Gt (numpy array): completeness array, N*14 [Nr_simu, Nr_inter, Completeness, int_corr, ang_sum, U orientations containing 9 elements]
     run_times = []
-    U_matched_all = np.asarray([g.U for g in grains])
-    if len(U_matched_all) > 0:
-        chunk_size = chunk_size_for_recon
-        for i in range(0, len(U_matched_all), chunk_size):
-            U_match = U_matched_all[i:i + chunk_size]
-            # iterative reconstruction
-            start = time.perf_counter()
-            # generate candidates
-            OR_all_candidates = ori_local_sampling_for_U_list(U_match, nr=OR_nr, gridsize=OR_gridsize)
+    U_rest = np.empty((0, 3, 3))
+    U_tested = np.empty((0, 3, 3))
+    for hkl_tol in hkl_tols:
+        for frac in fracs:
+            grains, indexer = utils.do_index(cf=cf_strong, unitcell=ucell, dstol=ds_tol,
+                                forgen=rings_for_gen, foridx=rings_for_scoring,
+                                hkl_tols=[hkl_tol], fracs=[frac], cosine_tol=cosine_tol, max_grains=1000)
+            U_generated = np.asarray([g.U for g in grains]).reshape(-1, 3, 3)
+            U_rest = _remaining_indexer_orientations(np.concatenate((U_rest, U_generated)), U_tested)
+            logging.info("hkl_tol={}, frac={}: {} untested candidates".format(hkl_tol, frac, len(U_rest)))
+            if len(U_rest) == 0:
+                continue
+            U_selected = U_rest[:max_points_per_iter]
+            for i in range(0, len(U_selected), chunk_size_for_recon):
+                U_match = U_selected[i:i + chunk_size_for_recon]
+                # iterative reconstruction
+                start = time.perf_counter()
+                # generate candidates
+                OR_all_candidates = ori_local_sampling_for_U_list(U_match, nr=OR_nr, gridsize=OR_gridsize, chunk_size=U_match.shape[0])
                 
-            nr_Us = OR_all_candidates['len']
-            max_iter = int(np.ceil(nr_Us / chunk_size_for_recon))
-            if verbose >= 0:
-                logging.info("Computing chunk {} with {} candidates, got {} local sampled orientations in total to be computed in {} iterations.".format(i, U_match.shape[0], nr_Us, max_iter))
-            for k in range(max_iter):
-                start_idx = k * chunk_size_for_recon
-                end_idx = min((k + 1) * chunk_size_for_recon, nr_Us)
-                Us_test = OR_all_candidates['U'][start_idx:end_idx,:,:]
+                nr_Us = OR_all_candidates['len']
+                max_iter = int(np.ceil(nr_Us / chunk_size_for_recon))
+                if verbose >= 0:
+                    logging.info("Computing chunk {} with {} candidates, got {} local sampled orientations in total to be computed in {} iterations.".format(i, U_match.shape[0], nr_Us, max_iter))
+                for k in range(max_iter):
+                    if verbose >= 0:
+                        logging.info("***************** Iter no. {} / {} *****************".format(k, max_iter))
+                    start_idx = k * chunk_size_for_recon
+                    end_idx = min((k + 1) * chunk_size_for_recon, nr_Us)
+                    Us_test = OR_all_candidates['U'][start_idx:end_idx,:,:]
 
-                if sparse_cuda_dict['rows'].shape[0] > 2e8 and mask.shape[1] > 500:
-                    stride = int(mask.shape[1]/50)
-                    voxel_mask_coarse = np.zeros_like(mask, dtype=bool)
-                    voxel_mask_coarse[::stride, ::stride] = mask[::stride, ::stride]
-                    voxel_mask_coarse = voxel_mask_coarse[np.newaxis, :, :]
-                    # find out the diffraction position roughly
-                    DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
-                                                                   voxel_mask = voxel_mask_coarse, is_um_by_default=is_um_by_default,
+                    if sparse_cuda_dict['rows'].shape[0] > 2e8 and mask.shape[1] > 500:
+                        # hard coded parameters
+                        coarse_step = min(20, int(mask.shape[1]/50))
+                        min_coarse_comp = 0.3
+                        min_matched_reflections = 10
+                        tile_size = (mask.shape[1] + 1) // 2
+                        region_half_size = 20
+                        #target_nr_voxels = int(100000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 300*300 pixels
+                        #region_half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
+                        
+                        sample_mask = np.asarray(mask, dtype=bool)
+                        if sample_mask.ndim == 2:
+                            sample_mask = sample_mask[np.newaxis, :, :]
+                        voxel_mask_coarse = np.zeros_like(sample_mask, dtype=bool)
+                        voxel_mask_coarse[:, ::coarse_step, ::coarse_step] = (sample_mask[:, ::coarse_step, ::coarse_step])
+                        # find out the diffraction position
+                        if np.any(voxel_mask_coarse):
+                            DS, coarse_result = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
+                                                                       voxel_mask = voxel_mask_coarse, is_um_by_default=is_um_by_default,
+                                                                       sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
+                                                                       sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
+                        else:
+                            coarse_result = None
+                        voxel_mask = np.zeros_like(sample_mask, dtype=bool)
+                        seeds = []
+                        if coarse_result is not None and len(coarse_result):
+                            completeness = np.full(len(coarse_result), -np.inf)
+                            valid = (np.isfinite(coarse_result[:, 5]) & np.isfinite(coarse_result[:, 6]) & (coarse_result[:, 5] > 0))
+                            completeness[valid] = (coarse_result[valid, 6] / coarse_result[valid, 5])
+                            candidates = np.flatnonzero((completeness >= min_coarse_comp) & (coarse_result[:, 6] >= min_matched_reflections))
+                            order = candidates[np.argsort(-completeness[candidates])]
+                            for row_index in order:
+                                seed = coarse_result[row_index, [2, 1, 0]].astype(int)
+                                z, y, x = seed
+                                if voxel_mask[z, y, x]:
+                                    continue
+                                seeds.append(seed)
+                                y_start = max(0, y - region_half_size)
+                                y_stop = min(sample_mask.shape[1], y + region_half_size + 1)
+                                x_start = max(0, x - region_half_size)
+                                x_stop = min(sample_mask.shape[2], x + region_half_size + 1)
+                                voxel_mask[z, y_start:y_stop, x_start:x_stop] = True      
+                            voxel_mask &= sample_mask
+
+                        if not np.any(voxel_mask):
+                            logging.info("No reliable coarse region found; using the full sample mask.")
+                            voxel_mask = sample_mask.copy()
+                        logging.info("Selected {} coarse seeds covering {} voxels.".format(len(seeds), np.count_nonzero(voxel_mask)))
+
+                        # reconstruction with specificied voxel mask
+                        tile_mask = np.zeros_like(sample_mask, dtype=bool)
+                        for z in range(sample_mask.shape[0]):
+                            for y_start in range(0, sample_mask.shape[1], tile_size):
+                                y_stop = min(y_start + tile_size, sample_mask.shape[1])
+                                for x_start in range(0, sample_mask.shape[2], tile_size):
+                                    x_stop = min(x_start + tile_size, sample_mask.shape[2])
+                                    region = (slice(z, z + 1),slice(y_start, y_stop),slice(x_start, x_stop))
+                                    if not np.any(voxel_mask[region]):
+                                        continue
+                                    tile_mask[region] = voxel_mask[region]
+                                    DS, tile_result = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS,
+                                                                        dsmax=dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf,
+                                                                        y0=y0, is_um_by_default=is_um_by_default,
+                                                                        sparse_cuda_dict=sparse_cuda_dict,
+                                                                        intensity_drop_off=intensity_drop_off,
+                                                                        sample_mask_file=sample_mask_file,
+                                                                        voxel_mask=tile_mask,
+                                                                        f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
+                                    tile_mask[region] = False
+                    else:
+                        DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
+                                                                   voxel_mask = None, is_um_by_default=is_um_by_default,
                                                                    sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
                                                                    sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
-                    comp = np.where(fwd_voxel[:, 5] > 0, fwd_voxel[:, 6]/fwd_voxel[:, 5], -np.inf)
-                    best_voxel = fwd_voxel[np.argmax(comp)]
-                    seed_index = (int(best_voxel[2]), int(best_voxel[1]), int(best_voxel[0]))  # z, y, x
-                    target_nr_voxels = int(100000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 300*300 pixels
-                    half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
-                    voxel_mask = cuda_forward_calc.get_regional_voxel_mask(mask[np.newaxis, :, :], seed_index, (0, half_size, half_size))
-                    if verbose >= 0:
-                        logging.info("Use half_size of {} pixels to limit the regional indexing...".format(half_size))
-                else:
-                    voxel_mask = None
-                DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
-                                                               voxel_mask = voxel_mask, is_um_by_default=is_um_by_default,
-                                                               sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
-                                                               sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
-            if verbose >= 0:
-                ind_mask = np.where(DS['mask'])
-                nr_total = np.count_nonzero(DS['mask'])
-                if nr_total > 0:
-                    comp_loss = 1.0 - np.nansum(DS['completeness'][ind_mask], dtype=np.float64)/nr_total
-                    int_corr_mean = np.nansum(DS['intensity'][ind_mask], dtype=np.float64)/nr_total
-                    logging.info("*********************************** comp_loss = {} *********************************************".format(comp_loss))
-                    logging.info("*********************************** int_corr_mean = {} *********************************************".format(int_corr_mean))
+                U_tested = np.concatenate((U_tested, U_match))
+                U_rest = _remaining_indexer_orientations(U_rest, U_match)
+                if verbose >= 0:
+                    ind_mask = np.where(DS['mask'])
+                    nr_total = np.count_nonzero(DS['mask'])
+                    if nr_total > 0:
+                        comp_loss = 1.0 - np.nansum(DS['completeness'][ind_mask], dtype=np.float64)/nr_total
+                        int_corr_mean = np.nansum(DS['intensity'][ind_mask], dtype=np.float64)/nr_total
+                        logging.info("*********************************** comp_loss = {} *********************************************".format(comp_loss))
+                        logging.info("*********************************** int_corr_mean = {} *********************************************".format(int_corr_mean))
 
-            # save temporary output
-            end = time.perf_counter()
-            run_times.append(end-start)
-            logging.info("Total execution time: {:.4f} seconds for iteration {}".format(end - start, i))
-            try:
-                _, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=merge_flag, min_misori=min_misori, plot_flag=plot_flag)            
-            except Exception as e:
-                print("Failed to save temporary result: {}".format(e))
-            try:
-                outname = os.path.join(ds.analysispath, 'DS_tempI_{}.h5'.format(phase_str))
-                io.delete_file_if_exists(outname)
-                with h5py.File(outname, 'w') as hout:
-                    for key, value in DS.items():
-                        if not isinstance(value, dict):
-                            hout.create_dataset(key, data = value)
-                    hout.create_dataset('recon_para/minComp', data = minComp)
-                    hout.create_dataset('recon_para/hkl_tols', data = hkl_tols)
-                    hout.create_dataset('recon_para/fracs', data = fracs)
-                    hout.create_dataset('recon_para/rings_for_gen', data = rings_for_gen)
-                    hout.create_dataset('recon_para/rings_for_scoring', data = rings_for_scoring)
-                    hout.create_dataset('recon_para/run_time_in_seconds', data = end-start)
-                    hout.create_dataset('recon_para/y0', data = y0)
-                    hout.create_dataset('recon_para/phase_str', data=phase_str.encode('utf-8'))
-                    hout.create_dataset('recon_para/dsmax', data = dsmax)
-                print('Done with saving DS to a temporary file: {}'.format(outname))                
-            except Exception as e:
-                print("Failed to save temporary result: {}".format(e))
-    else:
-        logging.info("No candidate is found.")
+                # save temporary output
+                end = time.perf_counter()
+                run_times.append(end-start)
+                logging.info("Total execution time: {:.4f} seconds for iteration {}".format(end - start, i))
+                try:
+                    _, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=merge_flag, min_misori=min_misori, plot_flag=plot_flag)            
+                except Exception as e:
+                    print("Failed to save temporary result: {}".format(e))
+                try:
+                    outname = os.path.join(ds.analysispath, 'DS_tempI_{}.h5'.format(phase_str))
+                    io.delete_file_if_exists(outname)
+                    with h5py.File(outname, 'w') as hout:
+                        for key, value in DS.items():
+                            if not isinstance(value, dict):
+                                hout.create_dataset(key, data = value)
+                        hout.create_dataset('recon_para/minComp', data = minComp)
+                        hout.create_dataset('recon_para/hkl_tols', data = hkl_tols)
+                        hout.create_dataset('recon_para/fracs', data = fracs)
+                        hout.create_dataset('recon_para/rings_for_gen', data = rings_for_gen)
+                        hout.create_dataset('recon_para/rings_for_scoring', data = rings_for_scoring)
+                        hout.create_dataset('recon_para/run_time_in_seconds', data = end-start)
+                        hout.create_dataset('recon_para/y0', data = y0)
+                        hout.create_dataset('recon_para/phase_str', data=phase_str.encode('utf-8'))
+                        hout.create_dataset('recon_para/dsmax', data = dsmax)
+                    print('Done with saving DS to a temporary file: {}'.format(outname))                
+                except Exception as e:
+                    print("Failed to save temporary result: {}".format(e))
+
+    U_rest = _remaining_indexer_orientations(np.concatenate((np.asarray(OR['U']).reshape(-1, 3, 3), U_rest)),U_tested)
+    OR_rest = {'U': U_rest, 'len': len(U_rest)}
 
     # try the last run by putting seeding points in the region constituting the lowest thres_comp_frac of total voxels
     try:
@@ -4523,9 +4676,12 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         logging.info("**********************************************************************")
         logging.info("I am asked to run {} times with fwd_recon_last_run".format(niter_for_last_run))
         for i in range(niter_for_last_run):
+            if OR_rest['len'] == 0:
+                logging.info("No remaining orientations; skipping the final runs.")
+                break
             start = time.perf_counter()
             DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin, dsmax = dsmax,
-                            y0 = y0, is_um_by_default = is_um_by_default, tol_pixel = tol_pixel, OR = OR, dmin = dmin, minComp = minComp, chunk_size_for_recon = chunk_size_for_recon, max_points_per_iter = max_points_per_iter, hkls_sf = hkls_sf,
+                            y0 = y0, is_um_by_default = is_um_by_default, tol_pixel = tol_pixel, OR = OR_rest, dmin = dmin, minComp = minComp, chunk_size_for_recon = chunk_size_for_recon, max_points_per_iter = max_points_per_iter, hkls_sf = hkls_sf,
                             intensity_drop_off = intensity_drop_off, Nr_to_select = Nr_to_select, merge_flag = merge_flag, min_misori = min_misori, OR_nr = OR_nr, OR_gridsize = OR_gridsize,
                             max_grid_dim = max_grid_dim, chunk_size = chunk_size, sparse_cuda_dict = sparse_cuda_dict, cuda_peakfile = cuda_peakfile, f2scan=f2scan, twin_recon = twin_recon, plot_flag = plot_flag, verbose=verbose)
             end = time.perf_counter()
@@ -4669,7 +4825,7 @@ class run_fwd_recon_indexer:
         "intensity_drop_off": kwargs.get("intensity_drop_off", 0.99),       # intensity_drop_off (float): intensity drop-off value to control the indexing together with the completeness
         "Nr_to_select": kwargs.get("Nr_to_select", 500),                    # Nr_to_select (int): number of the top orientation to be selected as candidates, 500 by default
         "merge_flag": kwargs.get("merge_flag", False),                      # merge_flag (bool): flag for merging voxels with similar orientation to update grain labels
-        "max_points_per_iter": kwargs.get("max_points_per_iter", 500),      # max_points_per_iter (int): maximum number of seed points allowed for each iteration
+        "max_points_per_iter": kwargs.get("max_points_per_iter", 200),      # max_points_per_iter (int): maximum number of seed points allowed for each iteration
         "min_misori": kwargs.get("min_misori", 3.0),                        # min_misori (float): minimum misorientation to identify different grains [deg]
         "OR_nr": kwargs.get("OR_nr", 8),                                    # OR_nr (int): nr input for ori_local_sampling, 8 by default to give 730 orientations
         "OR_gridsize": kwargs.get("OR_gridsize", 0.002),                    # OR_gridsize (float): gridsize input for ori_local_sampling, 0.002 by default
@@ -4802,14 +4958,14 @@ if __name__ == "__main__":
     parser.add_argument('--dmin_min', default=5, help='Minimum dmin of the minimum acceptable distance for generating seeding points ')
     parser.add_argument('--dmin_nr', default=5, help='Number of dmin elements for generating seeding points ')
     parser.add_argument('--phase_id', default=0, help='Phase ID: 0, 1, 2, ..., 0 by default while empty is -1 ')
-    parser.add_argument('--max_points_per_iter', default=500, help='max_points_per_iter, maximum number of allowed seeding points, 500 by default ')   
+    parser.add_argument('--max_points_per_iter', default=200, help='max_points_per_iter, maximum number of allowed seeding points, 500 by default ')   
 
     # specifically for fwd_recon_G
     parser.add_argument('--cf_4d_flag', default=0, help='cf_4d_flag, 1 for cf_4d, 0 for cf_2d ')
     parser.add_argument('--cf_strong_frac', default=0.99, help='cf_strong_frac ')
     parser.add_argument('--cf_strong_dstol', default=0.004, help='cf_strong_dstol in angstrom^-1 ')
-    parser.add_argument('--tol_comp', default=0.6, help='Minimum tolerance completeness for saying matched G-vectors ')
-    parser.add_argument('--tol_angle', default=2.5, help='Maximum tolerance angle for saying matched G-vectors ')
+    parser.add_argument('--tol_comp', default=0.65, help='Minimum tolerance completeness for saying matched G-vectors ')
+    parser.add_argument('--tol_angle', default=1.5, help='Maximum tolerance angle for saying matched G-vectors ')
     
     parser.add_argument('--minComp', default=0.5, help='Minimum completeness to be considered as orientation candidates ')
     parser.add_argument('--TrustComp', default=0.95, help='Below which the voxels will be considered as active mask for generating seeding points ')
@@ -4878,7 +5034,7 @@ if __name__ == "__main__":
                 raise ValueError("chunk_size_for_recon (currently = {}) cannot be bigger than 1024".format(int(args.chunk_size_for_recon)))
             
             tol_comps = np.linspace(max([0.9, float(args.tol_comp)+0.05]), float(args.tol_comp), 3)
-            tol_angles = np.linspace(min([0.5, float(args.tol_angle)-0.05]), float(args.tol_angle), 3)  
+            tol_angles = np.linspace(min([0.25, float(args.tol_angle)-0.05]), float(args.tol_angle), 3)  
             # perform cuda calculation
             if int(args.method) == 0:
                 print("Generate a list of tol_comps: {}".format(tol_comps))
