@@ -203,8 +203,10 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
     float K_out_unit[3], dg[3];
     float dety, detz;
     int pixel_det[2];
-    const float rot_step = rot_angles[1]-rot_angles[0];
-    const float dty_step = dty_positions[1]-dty_positions[0];
+    // const float rot_step = rot_angles[1]-rot_angles[0];
+    // const float dty_step = dty_positions[1]-dty_positions[0];
+    const float rot_step = (rot_angles[nr_rot-1] - rot_angles[0]) / (nr_rot-1);
+    const float dty_step = (dty_positions[nr_dty-1] - dty_positions[0]) / (nr_dty-1);
     
     float dty, denom1, denom2;
     int dty_ind;
@@ -377,7 +379,12 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
 
                     // find dty indices
                     if (f2scan == 1)
-                        dty_proj = (dty*1000 - dty_positions[0] + dty_step/2) / dty_step; // f2scan is continuously moving dty, so each dty is in the middle of a dty bin, it must shifted half step
+                        // f2scan is continuously moving dty, so each dty is in the middle of a dty bin, it must shift half step
+                        if (dty_step < 0.0f) {
+                            dty_proj = (dty*1000 - dty_positions[0]) / dty_step - 0.5f;
+                        else
+                            dty_proj = (dty*1000 - dty_positions[0]) / dty_step + 0.5f
+                        }
                     else
                         dty_proj = (dty*1000 - dty_positions[0]) / dty_step;
                     

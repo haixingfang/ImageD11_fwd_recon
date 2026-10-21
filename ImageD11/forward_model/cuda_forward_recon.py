@@ -129,7 +129,8 @@ __device__ void Forward_Gt(float const *U, float const *S, float const *B, float
     float Omega_sol[2];
     float Omega[9]= {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     float tmp[3],tmp1[3],Gw[3], Gt[3];
-    const float rot_step = rot_angles[1]-rot_angles[0];
+    // const float rot_step = rot_angles[1]-rot_angles[0];
+    const float rot_step = (rot_angles[nr_rot-1] - rot_angles[0]) / (nr_rot-1);
     float theta, rot, tth_deg;
     float konst;
     int count = 0;
@@ -278,7 +279,8 @@ __device__ void Forward_Gt_match(float const *pos, float const *U, float const *
     float K_out_unit[3], dg[3];
     float dety, detz;
     int pixel_det[2];
-    const float rot_step = rot_angles[1]-rot_angles[0];
+    // const float rot_step = rot_angles[1]-rot_angles[0];
+    const float rot_step = (rot_angles[nr_rot-1] - rot_angles[0]) / (nr_rot-1);
     
     float dty, denom1, denom2;
     int proj_ind_start;
@@ -2269,7 +2271,8 @@ def fwd_Gt_match_for_one_position(dset_file, phase_str, cf_strong, Us, pos = Non
         rot_angles = ds.obincens
         rot_angles.sort()
         nr_rot = len(ds.obincens)
-    rot_step = rot_angles[1] - rot_angles[0]
+    # rot_step = rot_angles[1] - rot_angles[0]
+    rot_step = (rot_angles[nr_rot-1] - rot_angles[0]) / (nr_rot-1)
     nr_hkl = hkls.shape[0]
     if is_um_by_default:
         y0 = y0/1000 # convert to [mm]
@@ -2522,7 +2525,8 @@ def fwd_Gt_for_Us(dset_file, phase_str, Us, dsmax = 1.2, max_grid_dim = 2e9, ver
         rot_angles = ds.obincens
         rot_angles.sort()
         nr_rot = len(ds.obincens)
-    rot_step = rot_angles[1] - rot_angles[0]
+    # rot_step = rot_angles[1] - rot_angles[0]
+    rot_step = (rot_angles[nr_rot-1] - rot_angles[0]) / (nr_rot-1)
     nr_hkl = hkls.shape[0]
     if verbose >=2:
         logging.info('Start gpu calculation ...')
@@ -3114,7 +3118,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                 # print("**************************** iter {} *******************************".format(k))
                 if sparse_cuda_dict['rows'].shape[0] > 2e8 and mask.shape[1] > 500:
                     target_nr_voxels = int(100000/np.sqrt(sparse_cuda_dict['rows'].shape[0]/2e8)) # approximate to 300*300 pixels
-                    half_size = max(15, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
+                    half_size = max(20, int((np.sqrt(target_nr_voxels) - 1)/2))                  # half size of the bounding box around the seeding voxel
                     voxel_mask = cuda_forward_calc.get_regional_voxel_mask(mask[np.newaxis, :, :], (0, int(pxy[j, 0]), int(pxy[j, 1])), (0, half_size, half_size))
                     if verbose >= 0:
                         logging.info("Use half_size of {} pixels to limit the regional indexing...".format(half_size))

@@ -124,7 +124,8 @@ def _kernel_source():
     """Read the existing CUDA literal without executing the legacy module.
 
     Returns:
-        str: CUDA source with the rotation step derived from the full scan span.
+        str: Unmodified CUDA source with validated endpoint-based rotation and
+            translation steps. Comments do not participate in validation.
     """
     path = os.path.join(os.path.dirname(__file__), "cuda_forward_comp.py")
     with io.open(path, encoding="utf-8-sig") as source:
@@ -138,17 +139,18 @@ def _kernel_source():
             code = ast.literal_eval(node.value)
             if isinstance(code, string_types) and "forward_voxel_kernel" in code:
                 _require_translation_bounds(code)
-                original = "const float rot_step = rot_angles[1]-rot_angles[0];"
-                replacement = ("const float rot_step = (rot_angles[nr_rot-1] - "
-                               "rot_angles[0]) / (nr_rot-1);")
-                if code.count(original) != 1:
-                    raise ValueError("Unexpected CUDA rotation-step definition; review kernel compatibility")
-                code = code.replace(original, replacement)
-                original_dty = 'const float dty_step = dty_positions[1]-dty_positions[0];'
-                replacement_dty = 'const float dty_step = (dty_positions[nr_dty-1] - dty_positions[0]) / (nr_dty-1);'
-                if code.count(original_dty) != 1:
-                    raise ValueError('Unexpected CUDA translation-step definition; review kernel compatibility.')
-                return code.replace(original_dty, replacement_dty)
+                active = re.sub(r"/\*.*?\*/|//[^\n]*", "", code, flags=re.S)
+                active = re.sub(r"\s+", "", active)
+                for name, positions, count in (
+                        ('rot_step', 'rot_angles', 'nr_rot'),
+                        ('dty_step', 'dty_positions', 'nr_dty')):
+                    expected = 'constfloat{0}=({1}[{2}-1]-{1}[0])/({2}-1);'.format(
+                        name, positions, count)
+                    definitions = re.findall(r'constfloat' + name + r'=[^;]*;', active)
+                    if definitions != [expected]:
+                        raise ValueError('Unexpected CUDA {} definition; expected endpoint-based step.'.format(name))
+                return code
+
     raise ValueError("Expected cuda_code literal in cuda_forward_comp.py")
 
 

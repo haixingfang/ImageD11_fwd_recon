@@ -168,7 +168,8 @@ __device__ void ForwardCalc(float const *label_id, float const *pos, float const
     float K_out_unit[3], dg[3];
     float dety, detz;
     int pixel_det[2];
-    const float rot_step = rot_angles[1]-rot_angles[0];
+    // const float rot_step = rot_angles[1]-rot_angles[0];
+    const float rot_step = (rot_angles[nr_rot-1] - rot_angles[0]) / (nr_rot-1);
     
     float polarization = 0.95f;
     float dty, eta_rad, eta, rho_rad, Lorentz, Polarization, sum_intensity;
