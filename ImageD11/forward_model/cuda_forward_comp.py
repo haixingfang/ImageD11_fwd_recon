@@ -382,8 +382,9 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                         // f2scan is continuously moving dty, so each dty is in the middle of a dty bin, it must shift half step
                         if (dty_step < 0.0f) {
                             dty_proj = (dty*1000 - dty_positions[0]) / dty_step - 0.5f;
-                        else
-                            dty_proj = (dty*1000 - dty_positions[0]) / dty_step + 0.5f
+                            }
+                        else {
+                            dty_proj = (dty*1000 - dty_positions[0]) / dty_step + 0.5f;
                         }
                     else
                         dty_proj = (dty*1000 - dty_positions[0]) / dty_step;
