@@ -178,6 +178,91 @@ __device__ void beam_attenuation(const float pos_lab[3], float Lsam2det, float d
 }
 
 
+#ifndef IMAGED11_SORTED_SPARSE_PIXELS
+#define IMAGED11_SORTED_SPARSE_PIXELS 0
+#endif
+
+struct DetectorPixelSearch {
+    long long cursor, finish;
+#if IMAGED11_SORTED_SPARSE_PIXELS
+    unsigned short const *pixel_y, *pixel_z;
+    int lower_y, upper_y, upper_z, row_z;
+    bool bounded, indexed, seek_row;
+#endif
+
+    __device__ DetectorPixelSearch(long long begin,long long end,float dety,float detz,float radius_sq,
+            unsigned short const *y,unsigned short const *z)
+    {
+        cursor = begin;
+        finish = end;
+#if IMAGED11_SORTED_SPARSE_PIXELS
+        pixel_y = y;
+        pixel_z = z;
+        bounded = false;
+        indexed = false;
+        seek_row = true;
+        const long long linear_scan_limit = 16;
+        if (finish-cursor <= linear_scan_limit || !isfinite(dety) ||
+                !isfinite(detz) || !isfinite(radius_sq) || radius_sq < 0.0f) return;
+        float radius = sqrtf(radius_sq);
+        // Round outward; the original circular test decides boundary hits.
+        int lower_z = (int)floorf(detz-radius);
+        upper_z = (int)ceilf(detz+radius);
+        long long left = cursor, right = finish;
+        while (left < right) {
+            long long mid = left + (right-left)/2;
+            if ((int)pixel_z[mid] < lower_z) left = mid + 1;
+            else right = mid;
+        }
+        cursor = left;
+        bounded = true;
+        if (finish-cursor <= linear_scan_limit ||
+                (int)pixel_z[cursor+linear_scan_limit] > upper_z) return;
+        lower_y = (int)floorf(dety-radius);
+        upper_y = (int)ceilf(dety+radius);
+        row_z = (int)pixel_z[cursor];
+        indexed = true;
+#endif
+    }
+
+    __device__ __forceinline__ long long next()
+    {
+#if IMAGED11_SORTED_SPARSE_PIXELS
+        if (!bounded) return cursor < finish ? cursor++ : finish;
+        if (!indexed) {
+            if (cursor < finish && (int)pixel_z[cursor] <= upper_z) return cursor++;
+            return finish;
+        }
+        while (cursor < finish && row_z <= upper_z) {
+            if (seek_row) {
+                long long left = cursor, right = finish;
+                while (left < right) {
+                    long long mid = left + (right-left)/2;
+                    int z = (int)pixel_z[mid], y = (int)pixel_y[mid];
+                    if (z < row_z || (z == row_z && y < lower_y)) left = mid + 1;
+                    else right = mid;
+                }
+                cursor = left;
+                if (cursor == finish) return finish;
+                int found_z = (int)pixel_z[cursor];
+                if (found_z > row_z) {
+                    row_z = found_z;
+                    continue;
+                }
+                seek_row = false;
+            }
+            if ((int)pixel_z[cursor] == row_z && (int)pixel_y[cursor] <= upper_y)
+                return cursor++;
+            row_z++;
+            seek_row = true;
+        }
+        return finish;
+#else
+        return cursor < finish ? cursor++ : finish;
+#endif
+    }
+};
+
 /* The computational routine */
 __device__ void ForwardComp(float const *pos, float const *U, float const *S, float const *B,
                           float const *hkl, float const *hkls_sf, float const *hkls_weight, long long const *dty_indices, long long const *nnzs_sum,
@@ -488,7 +573,8 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                         float detz_f = (float)detz;
                         if (proj_left == proj_right) {
                             // w_left = 1.0, w_right = 0.0
-                            for (long long k = StartInd_left; k < EndInd_left; k++) {
+                            DetectorPixelSearch search_single(StartInd_left,EndInd_left,dety_f,detz_f,R2,pixel_exp_y,pixel_exp_z);
+                            for (long long k = search_single.next(); k < EndInd_left; k = search_single.next()) {
                                 float exp_y = static_cast<float>(pixel_exp_y[k]);
                                 float exp_z = static_cast<float>(pixel_exp_z[k]);
                                 float diff_y = exp_y - dety_f;
@@ -513,7 +599,8 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                             }
                         }
                         else {
-                            for (long long k = StartInd_left; k < EndInd_left; k++) {
+                            DetectorPixelSearch search_left(StartInd_left,EndInd_left,dety_f,detz_f,R2,pixel_exp_y,pixel_exp_z);
+                            for (long long k = search_left.next(); k < EndInd_left; k = search_left.next()) {
                                 float exp_y = static_cast<float>(pixel_exp_y[k]);
                                 float exp_z = static_cast<float>(pixel_exp_z[k]);
                                 float diff_y = exp_y - dety_f;
@@ -536,7 +623,8 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                                     int_penalty_sum[2] += int_pred * weight;
                                 }
                             }
-                            for (long long k = StartInd_right; k < EndInd_right; k++) {
+                            DetectorPixelSearch search_right(StartInd_right,EndInd_right,dety_f,detz_f,R2,pixel_exp_y,pixel_exp_z);
+                            for (long long k = search_right.next(); k < EndInd_right; k = search_right.next()) {
                                 float exp_y = static_cast<float>(pixel_exp_y[k]);
                                 float exp_z = static_cast<float>(pixel_exp_z[k]);
                                 float diff_y = exp_y - dety_f;
@@ -877,9 +965,53 @@ def cleanup_gpu_memory():
 # Register cleanup function
 atexit.register(cleanup_gpu_memory)
 
+def _sparse_pixels_are_sorted(pixel_y, pixel_z, dty_indices, nnzs_sum, nr_rot, nr_dty):
+    """Check detector (z, y) ordering once within each sparse frame.
+
+    Args:
+        pixel_y (numpy array): Contiguous detector columns.
+        pixel_z (numpy array): Contiguous detector rows.
+        dty_indices (numpy array): Int64 starts of translation blocks.
+        nnzs_sum (numpy array): Int64 frame starts relative to each block.
+        nr_rot (int): Frames per translation block.
+        nr_dty (int): Number of translation blocks.
+
+    Returns:
+        bool: True when the frame layout supports an ordered detector search.
+        Unsorted pixels or an unrecognized layout use the legacy linear scan.
+        No input is reordered or modified.
+    """
+    if (nr_rot < 1 or nr_dty < 1 or pixel_y.size != pixel_z.size or
+            dty_indices.size != nr_dty or nnzs_sum.size != nr_rot * nr_dty):
+        return False
+    offsets = nnzs_sum.reshape(nr_dty, nr_rot)
+    if np.any(offsets[:, 0] != 0):
+        return False
+    starts = (dty_indices[:, None] + offsets).reshape(-1)
+    count = pixel_y.size
+    if (starts[0] != 0 or np.any(starts < 0) or np.any(starts > count) or
+            np.any(starts[1:] < starts[:-1])):
+        return False
+    chunk_size = 1000000
+    for start in range(1, count, chunk_size):
+        end = min(start + chunk_size, count)
+        rows = pixel_z[start:end]
+        previous_rows = pixel_z[start - 1:end - 1]
+        out_of_order = ((rows < previous_rows) |
+                        ((rows == previous_rows) &
+                         (pixel_y[start:end] < pixel_y[start - 1:end - 1])))
+        first = np.searchsorted(starts, start, side='left')
+        last = np.searchsorted(starts, end, side='left')
+        out_of_order[starts[first:last] - start] = False
+        if np.any(out_of_order):
+            return False
+    return True
+
+
 class ForwardComp:
     def __init__(self):
         """Initialize the CUDA kernel once"""
+        self._sorted_pixel_search = False
         try:
             self.mod = SourceModule(cuda_code)
             self.kernel = self.mod.get_function("forward_comp_kernel")
@@ -909,6 +1041,9 @@ class ForwardComp:
         """
         Allocate sparse data on GPU once - this data is reused for all chunks
         It is required as pixel_exp_y, pixel_exp_z, pixel_exp_int is memory consuming !
+        Detector ordering is checked once per allocation. Sorted (z, y) frames
+        use an indexed search; unsorted input keeps the legacy linear scan.
+        Pixel arrays and frame offsets are never reordered.
         """
         if self.sparse_data_allocated:
             return
@@ -927,6 +1062,20 @@ class ForwardComp:
         self.rot_start_each_dty = np.ascontiguousarray(rot_start_each_dty.astype(np.float32))
         self.RotDet = np.ascontiguousarray(RotDet.astype(np.float32).flatten())
         self.param = np.ascontiguousarray(param.astype(np.float32))
+        sorted_pixels = _sparse_pixels_are_sorted(
+            self.pixel_exp_y, self.pixel_exp_z, self.dty_indices, self.nnzs_sum,
+            int(self.param[1]), int(self.param[21]))
+        if sorted_pixels != self._sorted_pixel_search:
+            source = cuda_code
+            if sorted_pixels:
+                source = "#define IMAGED11_SORTED_SPARSE_PIXELS 1\n" + source
+            module = SourceModule(source)
+            kernel = module.get_function("forward_comp_kernel")
+            kernel_voxel = module.get_function("forward_voxel_kernel")
+            self.mod = module
+            self.kernel = kernel
+            self.kernel_voxel = kernel_voxel
+            self._sorted_pixel_search = sorted_pixels
         
         # Allocate device memory for the inputs
         self.d_hkl = cuda.mem_alloc(self.hkl.nbytes)
