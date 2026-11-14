@@ -2727,7 +2727,28 @@ def combine_2grainmaps(grainmap_file, grainmap_file_fwd, crystal_system, min_mis
 
     assert 'U' in gm.DS.keys(), "gm.DS must contain the key U"
     assert 'U' in gm_fwd.DS.keys(), "gm_fwd.DS must contain the key U"
-    
+
+    # Centre-crop both maps to their common spatial dimensions.
+    shapes = [gm.DS['U'].shape[:3], gm_fwd.DS['U'].shape[:3]]
+    target_shape = tuple(min(s1, s2) for s1, s2 in zip(*shapes))
+    # Odd differences require an explicit choice of physical alignment.
+    for shape in shapes:
+        if any((size - target) % 2 for size, target in zip(shape, target_shape)):
+            raise ValueError('Map shapes {} cannot be centre-aligned by integer cropping.'.format(shapes))
+    for grain_map, shape in zip([gm, gm_fwd], shapes):
+        if shape == target_shape:
+            continue
+        starts = tuple((size - target) // 2 for size, target in zip(shape, target_shape))
+        crop = tuple(slice(start, start + size) for start, size in zip(starts, target_shape))
+        for key, value in grain_map.DS.items():
+            if not isinstance(value, np.ndarray):
+                continue
+            if value.ndim >= 3 and value.shape[:3] == shape:
+                grain_map.DS[key] = value[crop].copy()
+            elif key == 'mask' and value.ndim == 2 and value.shape == shape[1:]:
+                grain_map.DS[key] = value[crop[1:]].copy()
+        print('********************** Centre-cropped grain map from {} to {}.'.format(shape, target_shape))
+        
     # Get boolean masks for non-NaN values
     mask1 = ~np.isnan(gm.DS['U'])
     mask2 = ~np.isnan(gm_fwd.DS['U'])
