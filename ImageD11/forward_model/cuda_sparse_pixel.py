@@ -122,7 +122,7 @@ __device__ void calc_G_from_peaks(float const dty_pos, float const rot, float co
     SamposW[0]=Omega[0]*tmp[0] + Omega[1]* tmp[1] + Omega[2]* tmp[2];
     SamposW[1]=Omega[3]*tmp[0] + Omega[4]* tmp[1] + Omega[5]* tmp[2];
     SamposW[2]=Omega[6]*tmp[0] + Omega[7]* tmp[1] + Omega[8]* tmp[2];
-    SamposW[1]+=(dty_pos - y0);
+    // SamposW[1]+=(dty_pos - y0); // comment on Nov 14, 2026
     // pos1_temp = SamposW[1];
 
     center[0] = Lsam2det_tr;

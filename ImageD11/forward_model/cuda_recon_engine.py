@@ -318,6 +318,49 @@ def _rotation_grid(value, tolerance):
     return grid, float(step), residual
 
 
+def _sparse_pixels_are_sorted(pixel_y, pixel_z, dty_indices, nnzs_sum, nr_rot, nr_dty):
+    """Check detector (z, y) ordering once within each sparse frame.
+
+    Args:
+        pixel_y (numpy array): Contiguous detector columns.
+        pixel_z (numpy array): Contiguous detector rows.
+        dty_indices (numpy array): Int64 starts of translation blocks.
+        nnzs_sum (numpy array): Int64 frame starts relative to each block.
+        nr_rot (int): Frames per translation block.
+        nr_dty (int): Number of translation blocks.
+
+    Returns:
+        bool: True when the frame layout supports an ordered detector search.
+        Unsorted pixels or an unrecognized layout use the legacy linear scan.
+        No input is reordered or modified.
+    """
+    if (nr_rot < 1 or nr_dty < 1 or pixel_y.size != pixel_z.size or
+            dty_indices.size != nr_dty or nnzs_sum.size != nr_rot * nr_dty):
+        return False
+    offsets = nnzs_sum.reshape(nr_dty, nr_rot)
+    if np.any(offsets[:, 0] != 0):
+        return False
+    starts = (dty_indices[:, None] + offsets).reshape(-1)
+    count = pixel_y.size
+    if (starts[0] != 0 or np.any(starts < 0) or np.any(starts > count) or
+            np.any(starts[1:] < starts[:-1])):
+        return False
+    chunk_size = 1000000
+    for start in range(1, count, chunk_size):
+        end = min(start + chunk_size, count)
+        rows = pixel_z[start:end]
+        previous_rows = pixel_z[start - 1:end - 1]
+        out_of_order = ((rows < previous_rows) |
+                        ((rows == previous_rows) &
+                         (pixel_y[start:end] < pixel_y[start - 1:end - 1])))
+        first = np.searchsorted(starts, start, side='left')
+        last = np.searchsorted(starts, end, side='left')
+        out_of_order[starts[first:last] - start] = False
+        if np.any(out_of_order):
+            return False
+    return True
+
+
 class ReconstructionGPU(object):
     """Own persistent sparse buffers and reusable scoring workspaces."""
 
@@ -415,7 +458,12 @@ class ReconstructionGPU(object):
             raise MemoryError("Sparse data need {:.2f} GiB; budget is {:.2f} GiB".format(
                 required / 2**30, self._budget / 2**30))
         try:
+            self._sorted_pixel_search = _sparse_pixels_are_sorted(
+                pixels["cols"], pixels["rows"], offsets, starts,
+                self.nr_rot, self.nr_dty)
             code = _kernel_source()
+            if self._sorted_pixel_search:
+                code = "#define IMAGED11_SORTED_SPARSE_PIXELS 1\n" + code
             self.kernel_sha256 = hashlib.sha256(code.encode()).hexdigest()
             self._module = compiler(code)
             self._paired_kernel = self._module.get_function("forward_comp_kernel")
