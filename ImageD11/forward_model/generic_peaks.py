@@ -83,14 +83,12 @@ Command line
   --slice 0:200 --distance 150 --y0 1033.5 --z0 1080.5 --pixel-size 0.075
   --energy 40 --omega-start 0 --omega-step 0.25 --out peaks.h5``
 """
-from __future__ import annotations
+from __future__ import print_function
 
 import argparse
 import json
 import math
 import os
-from dataclasses import dataclass, field
-from typing import Iterable, Iterator, Sequence
 
 import numpy as np
 
@@ -100,6 +98,9 @@ from ImageD11 import cImageD11
 from ImageD11 import frelon_peaksearch
 from ImageD11 import sparseframe
 from ImageD11.sinograms import lima_segmenter
+
+__author__ = "Haixing Fang"
+__email__ = "haixingfang868@gmail.com"
 
 __all__ = [
     "DetectorCalibration",
@@ -149,8 +150,7 @@ _BLOB_COLUMNS = {
 # ---------------------------------------------------------------------------
 # configuration objects
 # ---------------------------------------------------------------------------
-@dataclass
-class DetectorCalibration:
+class DetectorCalibration(object):
     """Flat-detector calibration, all lengths in millimetres.
 
     Attributes
@@ -172,17 +172,18 @@ class DetectorCalibration:
         Free-form detector label, used in the HDF5 group names.
     """
 
-    distance: float
-    y_center: float
-    z_center: float
-    pixel_size: float | Sequence[float] = 0.075
-    wavelength: float | None = None
-    energy_kev: float | None = None
-    name: str = "generic"
+    def __init__(self, distance, y_center, z_center, pixel_size=0.075, wavelength=None, energy_kev=None, name="generic"):
+        self.distance = distance
+        self.y_center = y_center
+        self.z_center = z_center
+        self.pixel_size = pixel_size
+        self.wavelength = wavelength
+        self.energy_kev = energy_kev
+        self.name = name
 
     # -- derived quantities -------------------------------------------------
     @property
-    def pixel_size_yz(self) -> tuple[float, float]:
+    def pixel_size_yz(self):
         """Pixel size as ``(y, z)`` in mm."""
         if np.isscalar(self.pixel_size):
             return float(self.pixel_size), float(self.pixel_size)
@@ -190,7 +191,7 @@ class DetectorCalibration:
         return float(py), float(pz)
 
     @property
-    def wavelength_angstrom(self) -> float:
+    def wavelength_angstrom(self):
         """Wavelength in Angstrom (``energy_kev`` converted if needed)."""
         if self.wavelength is not None:
             return float(self.wavelength)
@@ -198,18 +199,18 @@ class DetectorCalibration:
             return 12.398419843320026 / float(self.energy_kev)
         raise ValueError("DetectorCalibration needs wavelength or energy_kev")
 
-    def radius_mm(self, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+    def radius_mm(self, y, z):
         """Distance of ``(y, z)`` pixels from the beam centre, in mm."""
         py, pz = self.pixel_size_yz
         dy = (np.asarray(y, dtype=float) - self.y_center) * py
         dz = (np.asarray(z, dtype=float) - self.z_center) * pz
         return np.hypot(dy, dz)
 
-    def two_theta_deg(self, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+    def two_theta_deg(self, y, z):
         """Two-theta [deg] of ``(y, z)`` pixels, flat detector approximation."""
         return np.degrees(np.arctan2(self.radius_mm(y, z), float(self.distance)))
 
-    def as_dict(self) -> dict:
+    def as_dict(self):
         """Plain mapping, handy for HDF5 attributes."""
         return {
             "name": self.name,
@@ -224,8 +225,7 @@ class DetectorCalibration:
         }
 
 
-@dataclass
-class SegmentationOptions:
+class SegmentationOptions(object):
     """Parameters handed to the notebook segmentation code.
 
     Attributes
@@ -250,13 +250,14 @@ class SegmentationOptions:
         ``reader()`` does in ``lima_segmenter``.
     """
 
-    cut: float = 1.0
-    pixels_in_spot: int = 3
-    howmany: int = 100000
-    mask: np.ndarray | None = None
-    bg: np.ndarray | None = None
+    def __init__(self, cut=1.0, pixels_in_spot=3, howmany=100000, mask=None, bg=None):
+        self.cut = cut
+        self.pixels_in_spot = pixels_in_spot
+        self.howmany = howmany
+        self.mask = mask
+        self.bg = bg
 
-    def validated(self) -> "SegmentationOptions":
+    def validated(self):
         """Return a copy with scalar types normalised and the mask checked."""
         mask = None if self.mask is None else np.ascontiguousarray(
             np.asarray(self.mask).astype(np.uint8))
@@ -281,7 +282,7 @@ class SegmentationOptions:
 # ---------------------------------------------------------------------------
 # HDF5 input
 # ---------------------------------------------------------------------------
-def _parse_slice(spec: str | slice | None) -> slice:
+def _parse_slice(spec):
     """Turn ``"start:stop:step"`` (any part optional) into a ``slice``."""
     if spec is None:
         return slice(None)
@@ -289,14 +290,14 @@ def _parse_slice(spec: str | slice | None) -> slice:
         return spec
     parts = str(spec).split(":")
     if len(parts) > 3:
-        raise ValueError(f"cannot parse frame slice {spec!r}")
+        raise ValueError('cannot parse frame slice {!r}'.format(spec))
     values = [int(p) if p.strip() else None for p in parts]
     while len(values) < 3:
         values.append(None)
     return slice(*values)
 
 
-class H5FrameStack:
+class H5FrameStack(object):
     """Lazy reader for a stack of detector images stored in one HDF5 dataset.
 
     The caller decides where the images live::
@@ -314,32 +315,30 @@ class H5FrameStack:
         Which frames to use, as a ``slice`` or ``"start:stop:step"`` string.
     """
 
-    def __init__(self, filename: str, key: str,
-                 frame_slice: str | slice | None = None):
+    def __init__(self, filename, key, frame_slice=None):
         self.filename = os.path.abspath(filename)
         self.key = key
         self.frame_slice = _parse_slice(frame_slice)
-        self._handle: h5py.File | None = None
+        self._handle = None
         with h5py.File(self.filename, "r") as handle:
             if key not in handle:
-                raise KeyError(f"{key!r} not found in {filename!r}")
+                raise KeyError('{!r} not found in {!r}'.format(key, filename))
             dataset = handle[key]
             if dataset.ndim != 3:
                 raise ValueError(
-                    f"dataset {key!r} has shape {dataset.shape}, expected "
-                    "(nframes, slow, fast)")
+                    'dataset {!r} has shape {}, expected (nframes, slow, fast)'.format(key, dataset.shape))
             # read the metadata while the file handle is still open
             self._shape = dataset.shape
             self._dtype = dataset.dtype
 
     # -- basic properties ---------------------------------------------------
     @property
-    def dataset_shape(self) -> tuple[int, int, int]:
+    def dataset_shape(self):
         """Full shape of the underlying dataset."""
         return self._shape
 
     @property
-    def image_shape(self) -> tuple[int, int]:
+    def image_shape(self):
         """``(slow, fast)`` shape of one frame."""
         return int(self._shape[1]), int(self._shape[2])
 
@@ -348,57 +347,55 @@ class H5FrameStack:
         """Storage dtype of the images."""
         return self._dtype
 
-    def __len__(self) -> int:
+    def __len__(self):
         start, stop, step = self.frame_slice.indices(self._shape[0])
         return len(range(start, stop, step))
 
-    def frame_indices(self) -> np.ndarray:
+    def frame_indices(self):
         """The dataset frame indices selected by ``frame_slice``."""
         start, stop, step = self.frame_slice.indices(self._shape[0])
         return np.arange(start, stop, step, dtype=int)
 
     # -- reading ------------------------------------------------------------
-    def _dataset(self) -> h5py.Dataset:
+    def _dataset(self):
         if self._handle is None:
             self._handle = h5py.File(self.filename, "r")
         return self._handle[self.key]
 
-    def frame(self, index: int) -> np.ndarray:
+    def frame(self, index):
         """Read frame ``index`` (position inside the slice, not in the file)."""
         dataset = self._dataset()
         file_index = int(self.frame_indices()[index])
         return np.asarray(dataset[file_index])
 
-    def __getitem__(self, index: int) -> np.ndarray:
+    def __getitem__(self, index):
         return self.frame(index)
 
-    def __iter__(self) -> Iterator[np.ndarray]:
+    def __iter__(self):
         dataset = self._dataset()
         for file_index in self.frame_indices():
             yield np.asarray(dataset[int(file_index)])
 
-    def close(self) -> None:
+    def close(self):
         """Close the file handle, if it was opened."""
         if self._handle is not None:
             self._handle.close()
             self._handle = None
 
-    def __enter__(self) -> "H5FrameStack":
+    def __enter__(self):
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *exc_info):
         self.close()
 
-    def __repr__(self) -> str:
-        return (f"H5FrameStack({self.filename!r}, key={self.key!r}, "
-                f"shape={self._shape}, slice={self.frame_slice})")
+    def __repr__(self):
+        return ('H5FrameStack({!r}, key={!r}, shape={}, slice={})'.format(self.filename, self.key, self._shape, self.frame_slice))
 
 
 # ---------------------------------------------------------------------------
 # stage 1: segmentation
 # ---------------------------------------------------------------------------
-def segment_frame(image: np.ndarray, options: SegmentationOptions
-                  ) -> "sparseframe.sparse_frame | None":
+def segment_frame(image, options):
     """Threshold one frame and reduce it to a sparse pixel list.
 
     This is the ``reader()``/``clean()`` step of
@@ -422,7 +419,7 @@ def segment_frame(image: np.ndarray, options: SegmentationOptions
     """
     image = np.asarray(image)
     if image.ndim != 2:
-        raise ValueError(f"expected a 2D frame, got shape {image.shape}")
+        raise ValueError('expected a 2D frame, got shape {}'.format(image.shape))
 
     if options.mask is not None and options.mask.dtype != np.uint8:
         # callers reuse the validated object, so this copy happens once
@@ -433,7 +430,7 @@ def segment_frame(image: np.ndarray, options: SegmentationOptions
         mask = np.ones(shape, np.uint8)
     elif mask.shape != shape:
         raise ValueError(
-            f"mask shape {mask.shape} does not match frame shape {shape}")
+            'mask shape {} does not match frame shape {}'.format(mask.shape, shape))
 
     # Reuse the notebook options object so that ``clean``/``top_pixels`` see
     # exactly the fields they expect (thresholds, howmany, mask).
@@ -468,8 +465,7 @@ def segment_frame(image: np.ndarray, options: SegmentationOptions
 # ---------------------------------------------------------------------------
 # stage 2: labelling
 # ---------------------------------------------------------------------------
-@dataclass
-class FrameBlobs:
+class FrameBlobs(object):
     """Labelled blobs of a single frame.
 
     Attributes
@@ -485,22 +481,22 @@ class FrameBlobs:
         Mapping of :data:`SINGLE_PEAK_COLUMNS` to 1D arrays, one entry per blob.
     """
 
-    frame: int
-    omega: float
-    labels: np.ndarray
-    peaks: dict[str, np.ndarray] = field(default_factory=dict)
+    def __init__(self, frame, omega, labels, peaks=None):
+        self.frame = frame
+        self.omega = omega
+        self.labels = labels
+        self.peaks = {} if peaks is None else peaks
 
-    def __len__(self) -> int:
+    def __len__(self):
         return int(len(self.peaks["y"])) if "y" in self.peaks else 0
 
     @property
-    def nlabels(self) -> int:
+    def nlabels(self):
         """Number of blobs kept on this frame."""
         return len(self)
 
 
-def _empty_frame_blobs(frame: int, omega: float,
-                       shape: tuple[int, int]) -> FrameBlobs:
+def _empty_frame_blobs(frame, omega, shape):
     empty = {name: np.zeros(0, dtype=np.int32 if name in ("label", "npixels")
                             else float) for name in SINGLE_PEAK_COLUMNS}
     empty["frame"] = np.full(0, frame, dtype=int)
@@ -509,11 +505,7 @@ def _empty_frame_blobs(frame: int, omega: float,
                       labels=np.zeros(shape, np.int32), peaks=empty)
 
 
-def label_frame(sparse: "sparseframe.sparse_frame | None",
-                image: np.ndarray,
-                omega: float = 0.0,
-                min_pixels: int = 3,
-                frame: int = 0) -> FrameBlobs:
+def label_frame(sparse, image, omega=0.0, min_pixels=3, frame=0):
     """Group segmented pixels into blobs and measure every blob.
 
     Connected components come from
@@ -583,8 +575,7 @@ def label_frame(sparse: "sparseframe.sparse_frame | None",
 # ---------------------------------------------------------------------------
 # aggregate containers
 # ---------------------------------------------------------------------------
-@dataclass
-class SinglePeaks:
+class SinglePeaks(object):
     """All 2D peaks of a stack, one row per blob.
 
     Every attribute is a 1D array of length :attr:`n`, in the order of
@@ -592,37 +583,38 @@ class SinglePeaks:
     :func:`merge_peaks` and maps each 2D peak to its merged peak.
     """
 
-    frame: np.ndarray
-    label: np.ndarray
-    y: np.ndarray
-    z: np.ndarray
-    omega: np.ndarray
-    intensity: np.ndarray
-    npixels: np.ndarray
-    y0: np.ndarray
-    y1: np.ndarray
-    z0: np.ndarray
-    z1: np.ndarray
-    spot3d_id: np.ndarray | None = None
+    def __init__(self, frame, label, y, z, omega, intensity, npixels, y0, y1, z0, z1, spot3d_id=None):
+        self.frame = frame
+        self.label = label
+        self.y = y
+        self.z = z
+        self.omega = omega
+        self.intensity = intensity
+        self.npixels = npixels
+        self.y0 = y0
+        self.y1 = y1
+        self.z0 = z0
+        self.z1 = z1
+        self.spot3d_id = spot3d_id
 
-    def __len__(self) -> int:
+    def __len__(self):
         return int(len(self.y))
 
     @property
-    def n(self) -> int:
+    def n(self):
         """Number of 2D peaks."""
         return len(self)
 
-    def column(self, name: str) -> np.ndarray:
+    def column(self, name):
         """One column by name (``SINGLE_PEAK_COLUMNS`` or ``spot3d_id``)."""
         if name not in SINGLE_PEAK_COLUMNS and name != "spot3d_id":
             raise KeyError(name)
         value = getattr(self, name, None)
         if value is None:
-            raise KeyError(f"column {name!r} is not populated yet")
+            raise KeyError('column {!r} is not populated yet'.format(name))
         return value
 
-    def as_dict(self) -> dict[str, np.ndarray]:
+    def as_dict(self):
         """All populated columns as a mapping."""
         out = {name: getattr(self, name) for name in SINGLE_PEAK_COLUMNS}
         if self.spot3d_id is not None:
@@ -630,7 +622,7 @@ class SinglePeaks:
         return out
 
     @classmethod
-    def from_frames(cls, frames: Sequence[FrameBlobs]) -> "SinglePeaks":
+    def from_frames(cls, frames):
         """Concatenate the per-frame tables into one flat table."""
         if not frames:
             empty = np.zeros(0, dtype=float)
@@ -654,8 +646,7 @@ class SinglePeaks:
         )
 
 
-@dataclass
-class MergedPeaks:
+class MergedPeaks(object):
     """Peaks after merging 2D blobs across neighbouring frames.
 
     Attributes
@@ -672,31 +663,32 @@ class MergedPeaks:
         How many 2D peaks contributed to each merged peak.
     """
 
-    y: np.ndarray
-    z: np.ndarray
-    omega: np.ndarray
-    intensity: np.ndarray
-    npixels: np.ndarray
-    nmerged: np.ndarray
+    def __init__(self, y, z, omega, intensity, npixels, nmerged):
+        self.y = y
+        self.z = z
+        self.omega = omega
+        self.intensity = intensity
+        self.npixels = npixels
+        self.nmerged = nmerged
 
-    def __len__(self) -> int:
+    def __len__(self):
         return int(len(self.y))
 
 
-@dataclass
-class PeakSegmentation:
+class PeakSegmentation(object):
     """Result of :func:`process_stack`: every stage kept for inspection."""
 
-    calibration: DetectorCalibration
-    options: SegmentationOptions
-    omega: np.ndarray
-    image_shape: tuple[int, int]
-    frames: list[FrameBlobs]
-    sparse: list["sparseframe.sparse_frame | None"]
-    single: SinglePeaks
-    merged: MergedPeaks
+    def __init__(self, calibration, options, omega, image_shape, frames, sparse, single, merged):
+        self.calibration = calibration
+        self.options = options
+        self.omega = omega
+        self.image_shape = image_shape
+        self.frames = frames
+        self.sparse = sparse
+        self.single = single
+        self.merged = merged
 
-    def summary(self) -> dict:
+    def summary(self):
         """Small JSON-friendly description of the run."""
         return {
             "detector": self.calibration.name,
@@ -714,9 +706,7 @@ class PeakSegmentation:
 # ---------------------------------------------------------------------------
 # stage 3: merging
 # ---------------------------------------------------------------------------
-def merge_peaks(single: SinglePeaks,
-                omega_per_frame: Sequence[float],
-                radius: float = 1.6) -> MergedPeaks:
+def merge_peaks(single, omega_per_frame, radius=1.6):
     """Merge 2D blobs that overlap across neighbouring frames.
 
     Wraps ``ImageD11.frelon_peaksearch.do3dmerge`` -- the KD-tree +
@@ -775,11 +765,7 @@ def merge_peaks(single: SinglePeaks,
 # ---------------------------------------------------------------------------
 # whole pipeline
 # ---------------------------------------------------------------------------
-def segment_and_label(frames: Iterable[np.ndarray],
-                      omega: Sequence[float],
-                      options: SegmentationOptions
-                      ) -> tuple[list[FrameBlobs],
-                                 list["sparseframe.sparse_frame | None"]]:
+def segment_and_label(frames, omega, options):
     """Run stages 1 and 2 over every frame of a stack.
 
     Parameters
@@ -799,8 +785,8 @@ def segment_and_label(frames: Iterable[np.ndarray],
     """
     options = options.validated()
     omega = np.asarray(omega, dtype=float)
-    blobs: list[FrameBlobs] = []
-    sparses: list["sparseframe.sparse_frame | None"] = []
+    blobs = []
+    sparses = []
     for index, image in enumerate(frames):
         if index >= len(omega):
             raise ValueError("omega has fewer entries than the frame stack")
@@ -811,15 +797,11 @@ def segment_and_label(frames: Iterable[np.ndarray],
                                  frame=index))
     if len(blobs) != len(omega):
         raise ValueError(
-            f"got {len(blobs)} frames but {len(omega)} omega values")
+            'got {} frames but {} omega values'.format(len(blobs), len(omega)))
     return blobs, sparses
 
 
-def process_stack(stack: H5FrameStack,
-                  calibration: DetectorCalibration,
-                  omega: Sequence[float],
-                  options: SegmentationOptions | None = None,
-                  radius: float = 1.6) -> PeakSegmentation:
+def process_stack(stack, calibration, omega, options=None, radius=1.6):
     """Full segmentation -> labelling -> merging run over an HDF5 stack.
 
     Parameters
@@ -859,9 +841,7 @@ def process_stack(stack: H5FrameStack,
 # ---------------------------------------------------------------------------
 # stage 4 (optional): HDF5 output following forward_model/io.py
 # ---------------------------------------------------------------------------
-def write_sparse_h5(segmentation: PeakSegmentation,
-                    filename: str,
-                    overwrite: bool = True) -> str:
+def write_sparse_h5(segmentation, filename, overwrite=True):
     """Write the sparse pixels in the layout ``io.read_fsparse`` expects.
 
     The layout is copied from ``forward_projector.segment_frms`` (itself an
@@ -881,7 +861,7 @@ def write_sparse_h5(segmentation: PeakSegmentation,
         os.remove(filename)
 
     calibration = segmentation.calibration
-    group_name = f"/entry_0000/ESRF-ID11/{calibration.name}/data"
+    group_name = '/entry_0000/ESRF-ID11/{}/data'.format(calibration.name)
     options = {
         "chunks": (10000,),
         "maxshape": (None,),
@@ -890,9 +870,9 @@ def write_sparse_h5(segmentation: PeakSegmentation,
     }
     nframes = len(segmentation.omega)
     nnz = np.zeros(nframes, np.uint32)
-    rows: list[np.ndarray] = []
-    cols: list[np.ndarray] = []
-    values: list[np.ndarray] = []
+    rows = []
+    cols = []
+    values = []
     itype = np.dtype(np.float32)
     for index, sparse in enumerate(segmentation.sparse):
         if sparse is None or sparse.nnz == 0:
@@ -936,9 +916,7 @@ def write_sparse_h5(segmentation: PeakSegmentation,
     return filename
 
 
-def write_peaks_h5(segmentation: PeakSegmentation,
-                   filename: str,
-                   overwrite: bool = True) -> str:
+def write_peaks_h5(segmentation, filename, overwrite=True):
     """Write the single-peak table and the merged peaks to one HDF5 file.
 
     This is a *companion* to :func:`write_sparse_h5`: the sparse layout above
@@ -958,7 +936,7 @@ def write_peaks_h5(segmentation: PeakSegmentation,
         return filename
 
     calibration = segmentation.calibration
-    base = f"/entry_0000/ESRF-ID11/{calibration.name}/peaks"
+    base = '/entry_0000/ESRF-ID11/{}/peaks'.format(calibration.name)
     mode = "a" if append else "w"
     with h5py.File(filename, mode) as handle:
         group = handle.require_group(base)
@@ -967,7 +945,7 @@ def write_peaks_h5(segmentation: PeakSegmentation,
         group.attrs["n_single"] = int(len(segmentation.single))
         group.attrs["n_merged"] = int(len(segmentation.merged))
 
-        single = handle.require_group(f"{base}/single")
+        single = handle.require_group('{}/single'.format(base))
         for name in SINGLE_PEAK_COLUMNS:
             column = segmentation.single.column(name)
             dtype = np.int32 if name in ("frame", "label", "npixels") else "float"
@@ -981,7 +959,7 @@ def write_peaks_h5(segmentation: PeakSegmentation,
                                   data=segmentation.single.spot3d_id,
                                   dtype=np.int32)
 
-        merged = handle.require_group(f"{base}/merged")
+        merged = handle.require_group('{}/merged'.format(base))
         for name in ("y", "z", "omega", "intensity", "npixels"):
             if name in merged:
                 del merged[name]
@@ -998,9 +976,7 @@ def write_peaks_h5(segmentation: PeakSegmentation,
 # ---------------------------------------------------------------------------
 # self test
 # ---------------------------------------------------------------------------
-def _synthetic_stack(n_frames: int = 6,
-                     shape: tuple[int, int] = (48, 64),
-                     n_spots: int = 3) -> tuple[np.ndarray, np.ndarray]:
+def _synthetic_stack(n_frames=6, shape=(48, 64), n_spots=3):
     """Build a stack of Gaussian-ish spots that drift slowly across frames."""
     rng = np.random.default_rng(20261115)
     centres = [(10.0 + 6.0 * i, 12.0 + 12.0 * i) for i in range(n_spots)]
@@ -1022,7 +998,7 @@ def _synthetic_stack(n_frames: int = 6,
     return frames, omega
 
 
-def self_test(verbose: bool = True) -> int:
+def self_test(verbose=True):
     """Run the three stages on synthetic data; return 0 on success.
 
     No external file, detector or network access is used.
@@ -1100,7 +1076,7 @@ def self_test(verbose: bool = True) -> int:
 # ---------------------------------------------------------------------------
 # command line
 # ---------------------------------------------------------------------------
-def _load_auxiliary(path: str) -> np.ndarray | None:
+def _load_auxiliary(path):
     """Load a mask/background image from ``.npy`` or an EDF file."""
     if not path:
         return None
@@ -1110,7 +1086,7 @@ def _load_auxiliary(path: str) -> np.ndarray | None:
     return np.asarray(fabio.open(path).data)
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser():
     parser = argparse.ArgumentParser(
         description="Segment, label and merge peaks from a non-ID11 HDF5 "
                     "image stack (see the module docstring).",
@@ -1173,7 +1149,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv=None):
     """Command line entry point; returns a process exit code."""
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1218,7 +1194,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             omega = args.omega_start + args.omega_step * np.arange(len(stack))
         if len(omega) != len(stack):
-            parser.error(f"{len(omega)} omega values for {len(stack)} frames")
+            parser.error('{} omega values for {} frames'.format(len(omega), len(stack)))
         result = process_stack(stack, calibration, omega, options,
                                radius=args.radius)
 
