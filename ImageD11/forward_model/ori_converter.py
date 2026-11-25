@@ -1,3 +1,8 @@
+"""Orientation conversions using active crystal-to-sample rotation matrices."""
+
+__author__ = "Haixing Fang"
+__email__ = "haixingfang868@gmail.com"
+
 # it is adapted from hyperspherical-coverings/quat_utils.py and github transforms3d/euler.py and quaternions.py
 # cross verified with GrainRecon_v2 matlab functions
 # Haixing Fang, haixing.fang@esrf.fr
@@ -203,7 +208,13 @@ def quat2euler(q):
 
 
 def euler2quat(e):
-    #euler angle conventions are taken from EMSoft
+    """Convert Bunge ZXZ Euler angles to an active scalar-first quaternion.
+    Args:
+        e: Euler triplet (phi1, Phi, phi2) in radians, as in euler2u.
+    Returns:
+        q: Unit quaternion (w, x, y, z) for crystal-to-sample rotation.
+            quat2u(q) equals euler2u(e), not its transpose.
+    """
     ee = np.array(e) / 2
     cphi = np.cos(ee[1])
     sphi = np.sin(ee[1])
@@ -212,7 +223,7 @@ def euler2quat(e):
     cp = np.cos(ee[0] + ee[2])
     sp = np.sin(ee[0] + ee[2])
 
-    res = np.array([cphi * cp, -sphi * cm, -sphi * sm, -cphi * sp])    
+    res = np.array([cphi * cp, sphi * cm, sphi * sm, cphi * sp])
 
     return flip_up(res)
 

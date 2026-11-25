@@ -1105,7 +1105,12 @@ def OR_mis_angle(OR, crystal_system ='cubic', idx=0, plot_flag=True):
         crystal_system (str): crystal system in one of ['cubic', 'hexagonal', 'orthorhombic', 'tetragonal', 'trigonal', 'monoclinic', 'triclinic']
         idx (int): indice of orientation in the dict to serve as U0, 0 by default
     Returns:
-        OR (dict): updated OR dict containing extra "mis_angles_deg", "mis_axes", "mis_axis_xyz"
+        OR (dict): updated OR dict containing extra "mis_angles_deg", "mis_axes" and "mis_axes_xyz".
+            The angles are the physical minimum disorientations. The axes are one canonical but
+            representative-dependent choice among symmetry-equivalent minima: they are not reduced
+            to a fundamental zone, so compare axes across grains only after accounting for the
+            crystal symmetry. "mis_axes" is in the first orientation's crystal frame and
+            "mis_axes_xyz" is the same axis in the sample frame.
     """
     if crystal_system in ['cubic', 'hexagonal', 'orthorhombic', 'tetragonal', 'trigonal', 'monoclinic', 'triclinic']:
         crystal_structure = grainmaps.Symmetry[crystal_system]
@@ -1629,7 +1634,7 @@ def test_U_B_dependence(ucell, pars, U_test, OR_local = None, Bs = None, pos_tes
         Bs, _ = B_local_sampling(ucell.lattice_parameters, max_strain=max_strain, num_samples=num_samples)
     if OR_local is None:
         OR_local = ori_local_sampling(U_test, nr=nr, gridsize=gridsize, max_orientations=max_orientations)
-    crystal_system = cuda_forward_calc.get_crystal_system_from_spacegroup(ucell.spacegroup)
+    crystal_symmetries = grainmaps.symmetry_operators_from_spacegroup(ucell.spacegroup, ucell.lattice_parameters)
     if verbose>=0:
         logging.info('Got {} local sampled orientations'.format(OR_local['len']))
         logging.info('Got {} local sampled B matrices'.format(Bs.shape[0]))
@@ -1646,7 +1651,7 @@ def test_U_B_dependence(ucell, pars, U_test, OR_local = None, Bs = None, pos_tes
                 if fwd:
                     for fwd_element in fwd:
                         # compute U differences
-                        the_angle, the_axis, the_axis_xyz = grainmaps.disorientation(OR_local['U'][0].T, U.T, crystal_structure=grainmaps.Symmetry[crystal_system])
+                        the_angle, the_axis, the_axis_xyz = grainmaps.disorientation(OR_local['U'][0].T, U.T, crystal_structure=crystal_symmetries)
                         # compute B differences
                         hydro_diff = np.trace(B_test)/3 - np.trace(B0)/3         # Volumetric strain diff
                         eps_dev = B_test - (np.trace(B_test)/3) * np.eye(3)
