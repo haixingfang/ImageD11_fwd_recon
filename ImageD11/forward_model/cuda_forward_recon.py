@@ -1349,7 +1349,7 @@ def generate_seeding_points(mask, dmin, plot_flag=False, verbose=1, center_bias=
         seed_tree = KDTree(seed_list)
         min_distances, _ = seed_tree.query(all_indices)
         if verbose >= 2 and (i+1) % 200 == 0:
-            logging.info("{i+1} points generated...".format(i+1))
+            logging.info("{} points generated...".format(i+1))
     if verbose >= 1:
         logging.info("Generated {} centered points".format(len(seed_list)))
 
