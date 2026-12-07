@@ -29,6 +29,7 @@ import matplotlib.pyplot as plt
 import h5py
 import os, sys, glob
 import argparse
+import json
 import logging
 import time
 import gc
@@ -780,7 +781,7 @@ def count_nr_rot_per_dty(diffrz_pos, diffty_pos, tol=90):
     return nr_rot_per_dtys, chunk_indices, equal_nframes
 
 
-def write_sparse_cuda(h5name, sparse_cuda_dict):
+def write_sparse_cuda(h5name, sparse_cuda_dict, filter_parameters=None):
     """
     Write the output of read_sparse_from_all_scans or read_sparse_from_f2scan to an h5 file.
     Args:
@@ -796,22 +797,60 @@ def write_sparse_cuda(h5name, sparse_cuda_dict):
             rots (numpy array float32): rotation motor positions [deg]
             nr_rot_per_dty (int): number of rotation angles per dty
             rot_start_each_dty (numpy array float32): starting rotation angle at each dty position [deg]
+        filter_parameters (dict): settings used to prefilter the pixels, stored as an
+            hdf5 attribute so that a later prefiltered=True load can verify them
     """
     key_list = ['rows', 'cols', 'intensities', 'nnzs', 'nnzs_sum', 'dty_indices', 'dtys', 'rots', 'nr_rot_per_dty', 'gxyz', 'ds', 'eta_deg', 'dty_positions', 'rot_start_each_dty', 'rot_angles']
     data_types = ['uint16', 'uint16', 'uint16', 'int32', 'int64', 'int64', 'float32', 'float32', 'int32', 'float32', 'float32', 'float32', 'float32', 'float32', 'float32']
     with h5py.File(h5name, 'w') as hout:
+        if filter_parameters is None:
+            filter_parameters = sparse_cuda_dict.get('filter_parameters')
+        if filter_parameters is not None:
+            hout.attrs['filter_parameters'] = json.dumps(filter_parameters)
         for (key, data_type) in zip(key_list, data_types):
             if key in sparse_cuda_dict and sparse_cuda_dict[key] is not None:
                 hout.create_dataset(key, data = sparse_cuda_dict[key], dtype=data_type)
     print("Data has been written to {}".format(h5name))
 
 
-def read_sparse_cuda(h5name, verbose=1):
+def estimate_sparse_cuda_memory(h5name):
+    """Base and derived bytes that read_sparse_cuda will hold in memory."""
+    with h5py.File(h5name, 'r') as hin:
+        nr_pixel = hin['rows'].shape[0]
+        base = 6 * nr_pixel
+        derived = 0
+        for key, width in (('gxyz', 12), ('ds', 4), ('eta_deg', 4),
+                           ('dty_positions', 4), ('rot_angles', 4)):
+            if key in hin:
+                derived += width * nr_pixel
+    return base, derived
+
+
+def available_memory_gb():
+    """Best effort free memory in GB; None when it cannot be determined."""
+    try:
+        import psutil
+        return psutil.virtual_memory().available / 1024.0 ** 3
+    except Exception:
+        pass
+    try:
+        with open('/proc/meminfo') as fh:
+            for line in fh:
+                if line.startswith('MemAvailable:'):
+                    return int(line.split()[1]) * 1024 / 1024.0 ** 3
+    except (IOError, OSError):
+        pass
+    return None
+
+
+def read_sparse_cuda(h5name, verbose=1, max_memory_gb=None):
     """
     Read the data from sparse_cuda h5 file.
     Args:
         h5name (str): full path of the h5 name, usually h5name = os.path.join(ds.analysispath, 'sparse_cuda.h5')
         verbose (int): verbose level, 0, 1, 2
+        max_memory_gb (float): refuse to load more than this; by default 80% of the
+            available memory, and no check when that cannot be determined
     Returns:
         sparse_cuda_dict (dict): contains the following items
             rows (numpy array uint16): row indices = s_raw
@@ -825,6 +864,22 @@ def read_sparse_cuda(h5name, verbose=1):
             nr_rot_per_dty (int): number of rotation angles per dty
             rot_start_each_dty (numpy array float32): starting rotation angle at each dty position [deg]
     """
+    base_bytes, derived_bytes = estimate_sparse_cuda_memory(h5name)
+    need_gb = (base_bytes + derived_bytes) / 1024.0 ** 3
+    limit_gb = max_memory_gb
+    if limit_gb is None:
+        available_gb = available_memory_gb()
+        if available_gb is not None:
+            limit_gb = 0.8 * available_gb
+    if verbose >= 1:
+        logging.info("{}: {:.1f} GB to load ({:.1f} base + {:.1f} derived)".format(
+            h5name, need_gb, base_bytes / 1024.0 ** 3, derived_bytes / 1024.0 ** 3))
+    if limit_gb is not None and need_gb > limit_gb:
+        raise MemoryError(
+            "Refusing to load {}: {:.1f} GB of sparse pixels is above the {:.1f} GB "
+            "limit. Load a prefiltered file with prefiltered=True, or keep only the "
+            "base columns with keep_derived=False, or process the file in chunks.".format(
+                h5name, need_gb, limit_gb))
     sparse_cuda_dict = {}
     with h5py.File(h5name, 'r') as hin:
         sparse_cuda_dict['rows'] = hin['rows'][()]
@@ -839,12 +894,14 @@ def read_sparse_cuda(h5name, verbose=1):
         for key in ['gxyz', 'ds', 'eta_deg', 'dty_positions', 'rot_angles', 'rot_start_each_dty']:
             if key in hin:
                 sparse_cuda_dict[key] = hin[key][()]
+        if 'filter_parameters' in hin.attrs:
+            sparse_cuda_dict['filter_parameters'] = json.loads(hin.attrs['filter_parameters'])
     if verbose >= 2:
         print("Finished reading data from {}".format(h5name))
     return sparse_cuda_dict
 
 
-def auto_load_sparse_cuda(ds, cuda_peakfile='sparse_cuda.h5', f2scan=False, chunk_size=50, verbose=1):
+def auto_load_sparse_cuda(ds, cuda_peakfile='sparse_cuda.h5', f2scan=False, chunk_size=50, verbose=1, max_memory_gb=None):
     """
     automatic reading and writing sparse_cuda peaks from sparse files
     function to call read_sparse_cuda and write_sparse_cuda
@@ -865,12 +922,44 @@ def auto_load_sparse_cuda(ds, cuda_peakfile='sparse_cuda.h5', f2scan=False, chun
     else:
         if verbose >= 2:
             logging.info("Found {}; Read data directly from this file ...".format(h5name))
-        sparse_cuda_dict = read_sparse_cuda(h5name, verbose)
+        sparse_cuda_dict = read_sparse_cuda(h5name, verbose, max_memory_gb=max_memory_gb)
     return sparse_cuda_dict
 
 
+REQUIRED_SPARSE_CUDA_KEYS = ('rows', 'cols', 'intensities', 'nnzs', 'nnzs_sum',
+                             'dty_indices', 'dtys', 'rots', 'nr_rot_per_dty')
+
+
+def check_prefiltered_sparse_cuda(sparse_cuda_dict, phase_str, dsmin=None, dsmax=None,
+                                  ds_tol=None, thres_int=None, verbose=1):
+    """Validate a prefiltered file and warn when its recorded settings differ."""
+    missing = [key for key in REQUIRED_SPARSE_CUDA_KEYS if key not in sparse_cuda_dict]
+    if missing:
+        raise ValueError("prefiltered sparse_cuda file lacks {}".format(missing))
+    stored = sparse_cuda_dict.get('filter_parameters')
+    if not stored:
+        if verbose >= 1:
+            logging.warning("prefiltered=True but the file records no filter_parameters; "
+                            "cannot verify which pixels were kept")
+        return
+    requested = {'phase_str': phase_str, 'dsmin': dsmin, 'dsmax': dsmax,
+                 'ds_tol': ds_tol, 'thres_int': thres_int}
+    for key, value in requested.items():
+        if value is None or key not in stored:
+            continue
+        old = stored[key]
+        if isinstance(value, float) and isinstance(old, (int, float)):
+            same = abs(value - old) <= 1e-12 * max(1.0, abs(value))
+        else:
+            same = value == old
+        if not same and verbose >= 1:
+            logging.warning("filter_parameters[{}] is {} in the file but {} was requested".format(
+                key, old, value))
+
+
 def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=None, ds_tol=None, y0=0, is_um_by_default=True, thres_int=None, cf_template=None, gv_tol=0.01,
-                                     cone_beam_flag=False, cuda_peakfile='sparse_cuda.h5', max_grid_dim=2e9, f2scan=False, chunk_size=50, verbose=1):
+                                     cone_beam_flag=False, cuda_peakfile='sparse_cuda.h5', max_grid_dim=2e9, f2scan=False, chunk_size=50, verbose=1,
+                                     prefiltered=False, keep_derived=False, max_memory_gb=None):
     """
     automatic reading, writing and filtering sparse_cuda peaks from sparse files
     function to call auto_load_sparse_cuda and compute_gxyz_gpu
@@ -893,20 +982,29 @@ def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=Non
         chunk_size (int): chunk size for reading sparse pixels file
         cuda_peakfile (str): cuda peaks filename excluding the analysis path
         verbose (int): 0, 1 or 2, verbose level
+        prefiltered (bool): the file already holds filtered pixels and the g-vectors
+            are not needed; load it as it is instead of recomputing them
+        keep_derived (bool): keep gxyz, ds, eta_deg, dty_positions and rot_angles in
+            the filtered result; the reconstruction path does not need them
+        max_memory_gb (float): refuse to load a sparse file larger than this
     Returns:
         sparse_cuda_dict_filtered (dict): with gx, gy, gz, ds, eta_deg added and may be filtered by dis_tol and/or dsmax, cf_template
     """
     ds = ImageD11.sinograms.dataset.load(dset_file)
-    ds.phases = ds.get_phases_from_disk()
-    ucell = ds.phases.unitcells[phase_str]
-    
+
     # load all sparse pixels
-    sparse_cuda_dict = auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, f2scan=f2scan, verbose=verbose)
+    sparse_cuda_dict = auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, f2scan=f2scan,
+                                             verbose=verbose, max_memory_gb=max_memory_gb)
+    if prefiltered:
+        check_prefiltered_sparse_cuda(sparse_cuda_dict, phase_str, dsmin=dsmin, dsmax=dsmax,
+                                      ds_tol=ds_tol, thres_int=thres_int, verbose=verbose)
+        return sparse_cuda_dict
 
     # filter sparse pixels
     sparse_cuda_dict_filtered = compute_gxyz_gpu(dset_file, phase_str, dsmin = dsmin, dsmax = dsmax, ds_tol = ds_tol, thres_int = thres_int,
                                                  cf_template = cf_template, gv_tol = gv_tol, y0 = y0, is_um_by_default = is_um_by_default,
-                                                 sparse_cuda_dict = sparse_cuda_dict, cuda_peakfile = cuda_peakfile, f2scan = f2scan, verbose=verbose)
+                                                 sparse_cuda_dict = sparse_cuda_dict, cuda_peakfile = cuda_peakfile, f2scan = f2scan, verbose=verbose,
+                                                 keep_derived=keep_derived)
     del sparse_cuda_dict
     gc.collect()
     return sparse_cuda_dict_filtered
@@ -1041,7 +1139,8 @@ def compute_gxyz_cpu(pos, S, pixel_exp_y, pixel_exp_z, dty_positions, rot_angles
 
 
 def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = None, ds_tol = None, thres_int = None, cf_template = None, gv_tol = 0.01,
-                     y0 = 0, is_um_by_default = True, cone_beam_flag = False, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, verbose=1):
+                     y0 = 0, is_um_by_default = True, cone_beam_flag = False, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, verbose=1,
+                     keep_derived=False):
     """
     gpu version for computing [gx, gy, gz, ds, eta_deg] from peak positions on the detector, more suitable for all sparse pixels
     chunk dtys to compute approximate constant number of pixels if there are too many sparse pixels
@@ -1067,6 +1166,8 @@ def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = Non
         sparse_cuda_dict (dict): sparse cuda peaks dictionary
         cuda_peakfile (str): cuda peaks filename excluding the analysis path
         verbose (int): 0, 1 or 2, verbose level
+        keep_derived (bool): keep gxyz, ds, eta_deg, dty_positions and rot_angles in
+            the result; False keeps only the columns the reconstruction uses
     Returns:
         sparse_cuda_dict (dict): with gx, gy, gz, ds, eta_deg added and may be filtered by dis_tol and/or dsmax, cf_template
     """
@@ -1133,8 +1234,8 @@ def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = Non
     nr_pixel = sparse_cuda_dict['rows'].shape[0]
     nr_rot_per_dty = sparse_cuda_dict['nr_rot_per_dty']
     # Process data in chunks with optional garbage collection
-    chunk_size = int(0.95*max_grid_dim/10) # memory consuming variables are rows, cols, intensities, will add dty_positions, rot_angles and output*5
-    n_chunks = (nr_pixel + chunk_size - 1) // chunk_size
+    chunk_pixels = int(0.95*max_grid_dim/10) # memory consuming variables are rows, cols, intensities, will add dty_positions, rot_angles and output*5
+    n_chunks = (nr_pixel + chunk_pixels - 1) // chunk_pixels
     
     # Split dty into chunks such that each chunk has ~chunk_size pixels
     n_dty = len(sparse_cuda_dict['dty_indices'])
@@ -1149,7 +1250,7 @@ def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = Non
     for i in range(n_dty):
         acc_pixels += counts_per_dty[i]
         # if exceed threshold → cut chunk
-        if acc_pixels >= chunk_size:
+        if acc_pixels >= chunk_pixels:
             chunks_dty.append((start, i+1))
             start = i + 1
             acc_pixels = 0
@@ -1164,6 +1265,7 @@ def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = Non
         nr_pixel_removed = np.zeros((len(chunks_dty)+1,1), dtype='int32')
     else:
         nr_pixel_removed = np.array([0, 0], dtype='int32')
+    nnzs_global_cumsum = np.cumsum(sparse_cuda_dict['nnzs'])
     for i, (start_dty, end_dty) in enumerate(chunks_dty):
         # pixel indices
         start_idx = sparse_cuda_dict['dty_indices'][start_dty].item()
@@ -1179,7 +1281,6 @@ def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = Non
         pixel_exp_z_chunk = sparse_cuda_dict['rows'][start_idx:end_idx]
 
         # find rotation angles and dty positions
-        nnzs_global_cumsum = np.cumsum(sparse_cuda_dict['nnzs'])
         idxs = np.arange(start_idx, end_idx)
         frame_idx = np.searchsorted(nnzs_global_cumsum, idxs, side='right') # find the frame indices
         dty_idx = frame_idx // nr_rot_per_dty
@@ -1231,6 +1332,9 @@ def compute_gxyz_gpu(dset_file, phase_str, pos = None, dsmin = None, dsmax = Non
             nr_pixel_removed[i+1] = sparse_cuda_dict_temp['rows'].shape[0] - sparse_cuda_dict_temp_filtered['rows'].shape[0]
             if verbose >= 0:
                 print("start_idx = {} and {} pixels have been removed.".format(start_idx, nr_pixel_removed[i+1]))
+            if not keep_derived:
+                for key in ('gxyz', 'ds', 'eta_deg', 'dty_positions', 'rot_angles'):
+                    sparse_cuda_dict_temp_filtered.pop(key, None)
             start_idxs.append(start_idx - np.sum(nr_pixel_removed[0:i+1]))
             all_outputs.append(sparse_cuda_dict_temp_filtered)
 
@@ -1281,7 +1385,7 @@ def filter_sparse_cuda_dict(sparse_cuda_dict, dsmin = None, dsmax = None, ds_tol
     Returns:
         sparse_cuda_dict_filtered (dict): filtered by dis_tol and/or dsmax, cf_template
     """
-    if any(x is not None for x in (dsmin, dsmax, ds_tol, cf_template)):
+    if any(x is not None for x in (dsmin, dsmax, ds_tol, thres_int, cf_template)):
         # ############################ filter sparse_pixel
         mask = np.ones_like(sparse_cuda_dict['ds'], dtype=bool)
         if dsmin is not None:

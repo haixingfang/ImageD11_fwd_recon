@@ -1873,7 +1873,7 @@ def test_position_dependence(ucell, pars, U_test, positions=None, B_test=None, h
 
 def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsmax = None, pos0 = [0.0, 0.0, 0.0], y0 = 0, is_um_by_default = True,
                               int_factor = 100.0, tol_pixel = 0.5, hkls_sf = None, ds_tol = 0.005, OR = None, max_grid_dim = 2e9, chunk_size = 50,
-                              sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, twin_recon = False, plot_flag = True, verbose=1):
+                              sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, prefiltered = False, twin_recon = False, plot_flag = True, verbose=1):
     """
     compute completeness for a given list of orientations for 1 sample position p0 using gpu
     calls cuda code in cuda_forward_comp.py
@@ -1977,7 +1977,7 @@ def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsm
         # sparse_cuda_dict = cuda_sparse_pixel.auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, verbose=verbose)
         sparse_cuda_dict = cuda_sparse_pixel.auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmax=dsmax, ds_tol=ds_tol, y0=y0,
                                                      is_um_by_default=is_um_by_default, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size,
-                                                     f2scan=f2scan, verbose=verbose)
+                                                     f2scan=f2scan, prefiltered=prefiltered, verbose=verbose)
     
     # prepare input for cuda gpu
     RotDet = p['RotDet']
@@ -2858,7 +2858,7 @@ def combine_2grainmaps(grainmap_file, grainmap_file_fwd, crystal_system, min_mis
 def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None, y0 = 0, is_um_by_default = True,
               int_factor = 100.0, tol_pixel = 0.5, thres_comp_frac=0.2, SF_normalized=None, ds_tol = 0.005, thres_int = None, OR = None, dmins = None, minComp = 0.45,
               TrustComp = 0.95, chunk_size_for_recon = 512, intensity_drop_off = 0.99, Nr_to_select = 500, merge_flag = False, max_points_per_iter=200, min_misori = 3.0,
-              OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan=False,
+              OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan=False, prefiltered=False,
               twin_recon=False, plot_flag = False, niter_for_last_run = 2, verbose=0):
     """
     Iteratively generate a list of seeding points for indexing and reconstructing
@@ -2983,7 +2983,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
     if sparse_cuda_dict is None:
         # sparse_cuda_dict = cuda_sparse_pixel.auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, verbose=verbose)
         sparse_cuda_dict = cuda_sparse_pixel.auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=dsmin, dsmax=dsmax, ds_tol=ds_tol, y0=y0, is_um_by_default=is_um_by_default,
-                                                                              thres_int=thres_int, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, f2scan=f2scan, verbose=verbose)
+                                                                              thres_int=thres_int, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, f2scan=f2scan, prefiltered=prefiltered, verbose=verbose)
     # delete the keys that are not essential
     sparse_cuda_dict = cuda_sparse_pixel.sparse_cuda_dict_delete_keys(sparse_cuda_dict, keys_to_delete=None, verbose=verbose)
     if verbose >= 2:
@@ -3292,7 +3292,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
 def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None, y0 = 0, pxy=None,
                        is_um_by_default = True, int_factor = 100.0, tol_pixel = 0.5, hkls_sf = None, ds_tol = 0.005, OR = None, dmin = 3, minComp = 0.45, TrustComp = 0.95, chunk_size_for_recon = 512, intensity_drop_off = 0.99,
                        Nr_to_select = 500, merge_flag = False, max_points_per_iter = 200, min_misori = 3.0, OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None,
-                       cuda_peakfile = 'sparse_cuda.h5', f2scan=False, twin_recon = False, plot_flag = False, verbose=0):
+                       cuda_peakfile = 'sparse_cuda.h5', f2scan=False, prefiltered=False, twin_recon = False, plot_flag = False, verbose=0):
     """
     final run by generating points within voxels with completeness values below thres_comp_frac (0.2 by default) of voxels
     serves as the last try for fwd_recon and fwd_recon_G
@@ -3382,7 +3382,7 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         # sparse_cuda_dict = cuda_sparse_pixel.auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, verbose=verbose)
         sparse_cuda_dict = cuda_sparse_pixel.auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=dsmin, dsmax=dsmax, ds_tol=ds_tol, y0=y0,
                                                      is_um_by_default=is_um_by_default, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size,
-                                                     f2scan=f2scan, verbose=verbose)
+                                                     f2scan=f2scan, prefiltered=prefiltered, verbose=verbose)
 
     if hkls_sf is None:
         try:
@@ -3658,6 +3658,7 @@ class run_fwd_recon:
         "max_grid_dim": kwargs.get("max_grid_dim", 2e9),                    # max_grid_dim (int): maximum grid dimension 0, e.g. Maximum grid dimensions: 2147483647, 65535, 65535 for 48 GB A40 GPU
         "chunk_size": kwargs.get("chunk_size", 50),                         # chunk_size (int): chunk size for reading sparse pixels file
         "cuda_peakfile": kwargs.get("cuda_peakfile", "sparse_cuda.h5"),     # cuda_peakfile (str): cuda peaks filename excluding the analysis path
+        "prefiltered": kwargs.get("prefiltered", False),                    # prefiltered (bool): cuda_peakfile already holds filtered pixels, skip gxyz
         "f2scan": kwargs.get("f2scan", False),                              # f2scan (bool): data collected by f2scan macro or not
         "twin_recon": kwargs.get("twin_recon", False),                      # twin_recon (bool): consider the hkls_weight or not
         "plot_flag": kwargs.get("plot_flag", False),                        # plot_flag (bool): flag to plot the DS grain map
@@ -3755,7 +3756,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
                 y0 = 0, is_um_by_default = True, tol_pixel = 0.5, SF_normalized = None,
                 ds_tol = 0.005, thres_int = None, thres_comp_frac = 0.2, OR = None, chunk_size_for_recon = 512, minComp = 0.7, intensity_drop_off = 0.99, Nr_to_select = 500, merge_flag = False, min_misori = 3.0,
                 OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5',
-                f2scan = False, twin_recon = False, max_points_per_iter = 200, plot_flag = False, niter_for_last_run = 1, verbose=0):
+                f2scan = False, prefiltered = False, twin_recon = False, max_points_per_iter = 200, plot_flag = False, niter_for_last_run = 1, verbose=0):
     """
     Iteratively testing top G-vector matched orientations by computing completeness for their local sampled orientations
     Loop over completeness thresholds, then angular tolerances, in the supplied order
@@ -3882,7 +3883,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         # sparse_cuda_dict = cuda_sparse_pixel.auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, verbose=verbose)
         sparse_cuda_dict = cuda_sparse_pixel.auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=dsmin, dsmax=dsmax, ds_tol=ds_tol, thres_int=thres_int, y0=y0,
                                                      is_um_by_default=is_um_by_default, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size,
-                                                     f2scan=f2scan, verbose=verbose)
+                                                     f2scan=f2scan, prefiltered=prefiltered, verbose=verbose)
     # delete the keys that are not essential
     sparse_cuda_dict = cuda_sparse_pixel.sparse_cuda_dict_delete_keys(sparse_cuda_dict, keys_to_delete=None, verbose=verbose)
     if verbose >= 2:
@@ -4252,6 +4253,7 @@ class run_fwd_recon_G:
         "max_grid_dim": kwargs.get("max_grid_dim", 2e9),                    # max_grid_dim (int): maximum grid dimension 0, e.g. Maximum grid dimensions: 2147483647, 65535, 65535 for 48 GB A40 GPU
         "chunk_size": kwargs.get("chunk_size", 50),                         # chunk_size (int): chunk size for reading sparse pixels file
         "cuda_peakfile": kwargs.get("cuda_peakfile", "sparse_cuda.h5"),     # cuda_peakfile (str): cuda peaks filename excluding the analysis path
+        "prefiltered": kwargs.get("prefiltered", False),                    # prefiltered (bool): cuda_peakfile already holds filtered pixels, skip gxyz
         "f2scan": kwargs.get("f2scan", False),                              # f2scan (bool): data collected by f2scan macro or not
         "twin_recon": kwargs.get("twin_recon", False),                      # twin_recon (bool): consider the hkls_weight or not  
         "plot_flag": kwargs.get("plot_flag", False),                        # plot_flag (bool): flag to plot the DS grain map
@@ -4354,7 +4356,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                       rings_for_gen = [0, 1, 2, 3], rings_for_scoring = [0, 1, 2, 3, 4, 5], DS = None, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None,
                       y0 = 0, is_um_by_default = True, tol_pixel = 0.5, SF_normalized = None, ds_tol = 0.005, thres_int = None, thres_comp_frac = 0.2, OR = None, chunk_size_for_recon = 512, minComp = 0.7,
                       intensity_drop_off = 0.99, Nr_to_select = 500, merge_flag = False, min_misori = 3.0, OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50,
-                      sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, twin_recon = False, max_points_per_iter = 200, plot_flag = False, niter_for_last_run = 1, verbose=0):
+                      sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, prefiltered = False, twin_recon = False, max_points_per_iter = 200, plot_flag = False, niter_for_last_run = 1, verbose=0):
     """
     Generate orientation candidates based on ImageD11.indexing.indexer_from_colfile
     Then computing completeness for their local sampled orientations
@@ -4495,7 +4497,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         # sparse_cuda_dict = cuda_sparse_pixel.auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, verbose=verbose)
         sparse_cuda_dict = cuda_sparse_pixel.auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=dsmin, dsmax=dsmax, ds_tol=ds_tol, thres_int=thres_int, y0=y0,
                                                      is_um_by_default=is_um_by_default, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size,
-                                                     f2scan=f2scan, verbose=verbose)
+                                                     f2scan=f2scan, prefiltered=prefiltered, verbose=verbose)
     
     # delete the keys that are not essential
     sparse_cuda_dict = cuda_sparse_pixel.sparse_cuda_dict_delete_keys(sparse_cuda_dict, keys_to_delete=None, verbose=verbose)
@@ -4862,6 +4864,7 @@ class run_fwd_recon_indexer:
         "max_grid_dim": kwargs.get("max_grid_dim", 2e9),                    # max_grid_dim (int): maximum grid dimension 0, e.g. Maximum grid dimensions: 2147483647, 65535, 65535 for 48 GB A40 GPU
         "chunk_size": kwargs.get("chunk_size", 50),                         # chunk_size (int): chunk size for reading sparse pixels file
         "cuda_peakfile": kwargs.get("cuda_peakfile", "sparse_cuda.h5"),     # cuda_peakfile (str): cuda peaks filename excluding the analysis path
+        "prefiltered": kwargs.get("prefiltered", False),                    # prefiltered (bool): cuda_peakfile already holds filtered pixels, skip gxyz
         "f2scan": kwargs.get("f2scan", False),                              # f2scan (bool): data collected by f2scan macro or not
         "twin_recon": kwargs.get("twin_recon", False),                      # twin_recon (bool): consider the hkls_weight or not
         "plot_flag": kwargs.get("plot_flag", False),                        # plot_flag (bool): flag to plot the DS grain map
