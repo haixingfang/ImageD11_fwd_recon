@@ -2238,7 +2238,7 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
             output_comp_chunk = np.zeros_like(output_comp_chunk_dty)
             # [x y z old_comp old_int_corr Nr_simu Nr_inter int_corr flag_to_accpect_index indice_of_U]
             output_comp_chunk[:,0:5] = output_comp_chunk_temp[-1][:,0:5]
-            output_comp_chunk = sum(arr[:, [5, 6, 7]] for arr in output_comp_chunk_temp)
+            output_comp_chunk[:,5:8] = sum(arr[:, [5, 6, 7]] for arr in output_comp_chunk_temp)
 
             # get the flag for accpecting the indexing
             condition = (output_comp_chunk[:, 5] != 0) & ((output_comp_chunk[:, 6] / output_comp_chunk[:, 5]) > output_comp_chunk[:, 3]) & (output_comp_chunk[:, 7] > output_comp_chunk[:, 4]*(1-intensity_drop_off))
