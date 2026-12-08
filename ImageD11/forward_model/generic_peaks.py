@@ -563,11 +563,12 @@ def label_frame(sparse, image, omega=0.0, min_pixels=3, frame=0):
         omega=float(omega))
     cImageD11.blob_moments(blobs)
 
-    table = {name: blobs[:, getattr(cImageD11, column)].copy()
-             for name, column in _BLOB_COLUMNS.items()}
+    table = {}
+    for name, column in _BLOB_COLUMNS.items():
+        table[name] = blobs[:, getattr(cImageD11, column)].copy()
     table["label"] = np.arange(1, nkeep + 1, dtype=np.int32)
-    table["frame"] = np.full(nkeep, int(frame), dtype=int)
-    table["omega"] = np.full(nkeep, float(omega), dtype=float)
+    table["frame"] = np.zeros(nkeep, dtype=int) + int(frame)
+    table["omega"] = np.zeros(nkeep, dtype=float) + float(omega)
     return FrameBlobs(frame=int(frame), omega=float(omega),
                       labels=labels, peaks=table)
 
@@ -616,7 +617,9 @@ class SinglePeaks(object):
 
     def as_dict(self):
         """All populated columns as a mapping."""
-        out = {name: getattr(self, name) for name in SINGLE_PEAK_COLUMNS}
+        out = {}
+        for name in SINGLE_PEAK_COLUMNS:
+            out[name] = getattr(self, name)
         if self.spot3d_id is not None:
             out["spot3d_id"] = self.spot3d_id
         return out
@@ -626,11 +629,11 @@ class SinglePeaks(object):
         """Concatenate the per-frame tables into one flat table."""
         if not frames:
             empty = np.zeros(0, dtype=float)
-            return cls(empty, np.zeros(0, np.int32), *(empty for _ in range(9)))
-        columns = {
-            name: np.concatenate([f.peaks[name] for f in frames])
-            for name in SINGLE_PEAK_COLUMNS
-        }
+            return cls(empty, np.zeros(0, np.int32),
+                       *(empty for _ in range(9)))
+        columns = {}
+        for name in SINGLE_PEAK_COLUMNS:
+            columns[name] = np.concatenate([f.peaks[name] for f in frames])
         return cls(
             frame=columns["frame"].astype(int),
             label=columns["label"].astype(np.int32),
@@ -948,7 +951,10 @@ def write_peaks_h5(segmentation, filename, overwrite=True):
         single = handle.require_group('{}/single'.format(base))
         for name in SINGLE_PEAK_COLUMNS:
             column = segmentation.single.column(name)
-            dtype = np.int32 if name in ("frame", "label", "npixels") else "float"
+            if name in ("frame", "label", "npixels"):
+                dtype = np.int32
+            else:
+                dtype = "float"
             if name in single:
                 del single[name]
             single.create_dataset(name, data=column, dtype=dtype)
@@ -978,7 +984,7 @@ def write_peaks_h5(segmentation, filename, overwrite=True):
 # ---------------------------------------------------------------------------
 def _synthetic_stack(n_frames=6, shape=(48, 64), n_spots=3):
     """Build a stack of Gaussian-ish spots that drift slowly across frames."""
-    rng = np.random.default_rng(20261115)
+    rng = np.random.RandomState(20261115)
     centres = [(10.0 + 6.0 * i, 12.0 + 12.0 * i) for i in range(n_spots)]
     frames = np.zeros((n_frames,) + shape, np.float32)
     for index in range(n_frames):
@@ -1010,31 +1016,32 @@ def self_test(verbose=True):
     options = SegmentationOptions(cut=50.0, pixels_in_spot=3)
 
     if verbose:
-        print("self-test: synthetic stack", frames.shape,
-              "omega", omega[0], "->", omega[-1])
-        print("  calibration: distance %.1f mm, y0 %.1f, z0 %.1f, pixel %.3f mm,"
-              " lambda %.4f A" % (calibration.distance, calibration.y_center,
-                                  calibration.z_center,
-                                  calibration.pixel_size_yz[0],
-                                  calibration.wavelength_angstrom))
+        print("self-test: synthetic stack {} omega {} -> {}".format(
+            frames.shape, omega[0], omega[-1]))
+        print("  calibration: distance {:.1f} mm, y0 {:.1f}, z0 {:.1f}, "
+              "pixel {:.3f} mm, lambda {:.4f} A".format(
+                  calibration.distance, calibration.y_center,
+                  calibration.z_center, calibration.pixel_size_yz[0],
+                  calibration.wavelength_angstrom))
 
     # --- stage 1 -----------------------------------------------------------
     sparses = [segment_frame(frame, options) for frame in frames]
     assert all(s is not None and s.nnz > 0 for s in sparses), \
         "stage 1 produced an empty frame"
     if verbose:
-        print("stage 1 segmentation: pixels per frame",
-              [int(s.nnz) for s in sparses])
+        print("stage 1 segmentation: pixels per frame {}".format(
+            [int(s.nnz) for s in sparses]))
 
     # --- stage 2 -----------------------------------------------------------
     labelled = [label_frame(sparse, frame, omega=om,
-                           min_pixels=options.pixels_in_spot, frame=i)
-                for i, (sparse, frame, om) in enumerate(zip(sparses, frames, omega))]
+                            min_pixels=options.pixels_in_spot, frame=i)
+                for i, (sparse, frame, om) in enumerate(
+                    zip(sparses, frames, omega))]
     if verbose:
-        print("stage 2 labelling: blobs per frame",
-              [len(item) for item in labelled],
-              "| labels image dtype", labelled[0].labels.dtype,
-              "shape", labelled[0].labels.shape)
+        print("stage 2 labelling: blobs per frame {} | labels image dtype {} "
+              "shape {}".format([len(item) for item in labelled],
+                                labelled[0].labels.dtype,
+                                labelled[0].labels.shape))
     assert all(len(item) == 3 for item in labelled), \
         "expected 3 blobs per synthetic frame"
 
@@ -1043,25 +1050,25 @@ def self_test(verbose=True):
         first = labelled[0]
         print("  first frame peaks:")
         for row in range(len(first)):
-            print("    label %d  y=%.2f z=%.2f  I=%.1f  npix=%d  bbox y[%.0f:%.0f]"
-                  " z[%.0f:%.0f]" % (
-                      first.peaks["label"][row], first.peaks["y"][row],
+            print("    label {:d}  y={:.2f} z={:.2f}  I={:.1f}  npix={:d}  "
+                  "bbox y[{:.0f}:{:.0f}] z[{:.0f}:{:.0f}]".format(
+                      int(first.peaks["label"][row]), first.peaks["y"][row],
                       first.peaks["z"][row], first.peaks["intensity"][row],
-                      first.peaks["npixels"][row], first.peaks["y0"][row],
+                      int(first.peaks["npixels"][row]), first.peaks["y0"][row],
                       first.peaks["y1"][row], first.peaks["z0"][row],
                       first.peaks["z1"][row]))
-        print("  single peak table: %d rows, columns %s"
-              % (len(single), ", ".join(SINGLE_PEAK_COLUMNS)))
+        print("  single peak table: {:d} rows, columns {}".format(
+            len(single), ", ".join(SINGLE_PEAK_COLUMNS)))
 
     # --- stage 3 -----------------------------------------------------------
     merged = merge_peaks(single, omega, radius=1.6)
     if verbose:
-        print("stage 3 merging: %d 2D peaks -> %d merged peaks"
-              % (len(single), len(merged)))
+        print("stage 3 merging: {:d} 2D peaks -> {:d} merged peaks".format(
+            len(single), len(merged)))
         for row in range(len(merged)):
-            print("    y=%.2f z=%.2f omega=%.2f I=%.1f n=%d" % (
+            print("    y={:.2f} z={:.2f} omega={:.2f} I={:.1f} n={:d}".format(
                 merged.y[row], merged.z[row], merged.omega[row],
-                merged.intensity[row], merged.nmerged[row]))
+                merged.intensity[row], int(merged.nmerged[row])))
     assert len(merged) == 3, "expected the 3 synthetic spots to merge back to 3"
     assert single.spot3d_id is not None and len(single.spot3d_id) == len(single)
 
@@ -1202,10 +1209,10 @@ def main(argv=None):
     if args.out:
         write_sparse_h5(result, args.out, overwrite=True)
         write_peaks_h5(result, args.out, overwrite=True)
-        print("written", os.path.abspath(args.out))
+        print("written {}".format(os.path.abspath(args.out)))
     elif args.out_sparse:
         write_sparse_h5(result, args.out_sparse, overwrite=True)
-        print("written", os.path.abspath(args.out_sparse))
+        print("written {}".format(os.path.abspath(args.out_sparse)))
     return 0
 
 
