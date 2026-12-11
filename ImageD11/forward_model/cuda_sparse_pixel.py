@@ -33,6 +33,8 @@ import json
 import logging
 import time
 import gc
+import tempfile
+import errno
 from collections import defaultdict
 
 import ImageD11.sinograms.dataset
@@ -901,6 +903,15 @@ def read_sparse_cuda(h5name, verbose=1, max_memory_gb=None):
     return sparse_cuda_dict
 
 
+def _read_sparse_scans(ds, f2scan, chunk_size, verbose):
+    """Convert sparse scans without writing an HDF5 cache."""
+    if verbose >= 1:
+        logging.info("Converting sparse scans to CUDA-compatible peaks ...")
+    if f2scan:
+        return read_sparse_from_f2scan(ds)
+    return read_sparse_from_all_scans(ds, chunk_size=chunk_size)
+
+
 def auto_load_sparse_cuda(ds, cuda_peakfile='sparse_cuda.h5', f2scan=False, chunk_size=50, verbose=1, max_memory_gb=None):
     """
     automatic reading and writing sparse_cuda peaks from sparse files
@@ -909,12 +920,7 @@ def auto_load_sparse_cuda(ds, cuda_peakfile='sparse_cuda.h5', f2scan=False, chun
     # read sparse file and convert to cuda-compatible peaks
     h5name = os.path.join(ds.analysispath, cuda_peakfile)
     if not os.path.exists(h5name):
-        if verbose >= 1:
-            logging.info("Reading sparse file and convert to cuda-compatible peaks ...")
-        if f2scan:
-            sparse_cuda_dict = read_sparse_from_f2scan(ds)
-        else:
-            sparse_cuda_dict = read_sparse_from_all_scans(ds, chunk_size=chunk_size)
+        sparse_cuda_dict = _read_sparse_scans(ds, f2scan, chunk_size, verbose)
         try:
             write_sparse_cuda(h5name, sparse_cuda_dict)
         except Exception as e:
@@ -957,6 +963,32 @@ def check_prefiltered_sparse_cuda(sparse_cuda_dict, phase_str, dsmin=None, dsmax
                 key, old, value))
 
 
+def _save_prefiltered_cache(path, sparse, settings):
+    """Publish a complete filtered file without replacing an existing cache."""
+    fd, pending = tempfile.mkstemp(prefix=".sparse-prefilter-", suffix=".h5",
+                                   dir=os.path.dirname(path))
+    os.close(fd)
+    try:
+        write_sparse_cuda(pending, sparse, filter_parameters=settings)
+        stem, ext = os.path.splitext(path)
+        version = 0
+        while True:
+            output = path if version == 0 else "{}_{}{}".format(stem, version, ext)
+            try:
+                if os.name == 'nt':
+                    os.rename(pending, output)
+                else:
+                    os.link(pending, output)
+                return output
+            except OSError as exc:
+                if exc.errno != errno.EEXIST:
+                    raise
+                version += 1
+    finally:
+        if os.path.exists(pending):
+            os.remove(pending)
+
+
 def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=None, ds_tol=None, y0=0, is_um_by_default=True, thres_int=None, cf_template=None, gv_tol=0.01,
                                      cone_beam_flag=False, cuda_peakfile='sparse_cuda.h5', max_grid_dim=2e9, f2scan=False, chunk_size=50, verbose=1,
                                      prefiltered=False, keep_derived=False, max_memory_gb=None):
@@ -983,7 +1015,10 @@ def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=Non
         cuda_peakfile (str): cuda peaks filename excluding the analysis path
         verbose (int): 0, 1 or 2, verbose level
         prefiltered (bool): the file already holds filtered pixels and the g-vectors
-            are not needed; load it as it is instead of recomputing them
+            are not needed; load it as it is instead of recomputing them. If the
+            file is missing, filter the source scans and save the filtered file
+            at the requested path. If filter_parameters is absent or empty,
+            filter the file's pixels and save them in a sibling cache.
         keep_derived (bool): keep gxyz, ds, eta_deg, dty_positions and rot_angles in
             the filtered result; the reconstruction path does not need them
         max_memory_gb (float): refuse to load a sparse file larger than this
@@ -992,13 +1027,31 @@ def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=Non
     """
     ds = ImageD11.sinograms.dataset.load(dset_file)
 
-    # load all sparse pixels
-    sparse_cuda_dict = auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, f2scan=f2scan,
-                                             verbose=verbose, max_memory_gb=max_memory_gb)
+    source = os.path.abspath(os.path.join(ds.analysispath, cuda_peakfile))
+    cache_path = None
     if prefiltered:
-        check_prefiltered_sparse_cuda(sparse_cuda_dict, phase_str, dsmin=dsmin, dsmax=dsmax,
-                                      ds_tol=ds_tol, thres_int=thres_int, verbose=verbose)
-        return sparse_cuda_dict
+        # Open directly so a missing file cannot be populated with raw pixels.
+        if os.path.exists(source):
+            sparse_cuda_dict = read_sparse_cuda(source, verbose, max_memory_gb=max_memory_gb)
+            if sparse_cuda_dict.get('filter_parameters'):
+                check_prefiltered_sparse_cuda(sparse_cuda_dict, phase_str, dsmin=dsmin, dsmax=dsmax,
+                                              ds_tol=ds_tol, thres_int=thres_int, verbose=verbose)
+                sparse_cuda_dict['_sparse_source'] = source + " (prefiltered file)"
+                return sparse_cuda_dict
+            logging.warning("Sparse file %s has no filter_parameters metadata. Filtering its pixels in memory.",
+                            source)
+            stem, ext = os.path.splitext(source)
+            cache_path = stem + "_prefiltered" + ext
+        else:
+            logging.warning("Prefiltered sparse file %s is missing. Filtering source scans in memory.",
+                            source)
+            sparse_cuda_dict = _read_sparse_scans(ds, f2scan, chunk_size, verbose)
+            cache_path = source
+            source = os.path.abspath(dset_file) + " (dataset scan links)"
+    else:
+        sparse_cuda_dict = auto_load_sparse_cuda(
+            ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, f2scan=f2scan,
+            verbose=verbose, max_memory_gb=max_memory_gb)
 
     # filter sparse pixels
     sparse_cuda_dict_filtered = compute_gxyz_gpu(dset_file, phase_str, dsmin = dsmin, dsmax = dsmax, ds_tol = ds_tol, thres_int = thres_int,
@@ -1007,6 +1060,17 @@ def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=Non
                                                  keep_derived=keep_derived)
     del sparse_cuda_dict
     gc.collect()
+    if cache_path is not None:
+        settings = dict(phase_str=phase_str, dsmin=dsmin, dsmax=dsmax, ds_tol=ds_tol,
+                        thres_int=thres_int, y0=y0, is_um_by_default=is_um_by_default,
+                        f2scan=f2scan, gv_tol=gv_tol, used_cf_template=cf_template is not None,
+                        source=source)
+        settings = {key: value.tolist() if isinstance(value, (np.ndarray, np.generic)) else value
+                    for key, value in settings.items()}
+        saved = _save_prefiltered_cache(cache_path, sparse_cuda_dict_filtered, settings)
+        sparse_cuda_dict_filtered['filter_parameters'] = settings
+        logging.info("Saved filtered sparse pixels to %s. Use this file with prefiltered=True.", saved)
+    sparse_cuda_dict_filtered['_sparse_source'] = source + " (filtered in memory)"
     return sparse_cuda_dict_filtered
 
 
