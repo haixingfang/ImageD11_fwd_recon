@@ -995,9 +995,11 @@ def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=Non
     # load all sparse pixels
     sparse_cuda_dict = auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, f2scan=f2scan,
                                              verbose=verbose, max_memory_gb=max_memory_gb)
+    source = os.path.abspath(os.path.join(ds.analysispath, cuda_peakfile))
     if prefiltered:
         check_prefiltered_sparse_cuda(sparse_cuda_dict, phase_str, dsmin=dsmin, dsmax=dsmax,
                                       ds_tol=ds_tol, thres_int=thres_int, verbose=verbose)
+        sparse_cuda_dict['_sparse_source'] = source + " (prefiltered file)"
         return sparse_cuda_dict
 
     # filter sparse pixels
@@ -1007,6 +1009,7 @@ def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=Non
                                                  keep_derived=keep_derived)
     del sparse_cuda_dict
     gc.collect()
+    sparse_cuda_dict_filtered['_sparse_source'] = source + " (filtered in memory)"
     return sparse_cuda_dict_filtered
 
 

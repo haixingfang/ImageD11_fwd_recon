@@ -1092,6 +1092,16 @@ def _persistent_workflow(legacy, session):
         return result
 
     sparse.sparse_cuda_dict_delete_keys = register
+    plan_dty = comp._scoring_dty_ranges
+
+    def scoring_dty_ranges(sparse_data, nr_rot, nr_hkl):
+        """Reuse an already uploaded grid without budgeting for a second copy."""
+        if session.gpu is not None:
+            return [(0, len(sparse_data['dtys']))]
+        return plan_dty(sparse_data, nr_rot, nr_hkl)
+
+    comp._scoring_dty_ranges = scoring_dty_ranges
+    comp._chunk_calculator = legacy.cuda_forward_comp._chunk_calculator
     comp.ForwardComp = session.calculator
     comp.cuda_sparse_pixel = sparse
     recon.cuda_forward_comp = comp

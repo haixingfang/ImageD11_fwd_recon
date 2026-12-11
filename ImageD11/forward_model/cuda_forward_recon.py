@@ -2018,25 +2018,8 @@ def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsm
     if verbose >=2:
         logging.info('Start gpu calculation ...')
 
-    # check whether the sparse pixel data can be fit to the gpu memory
-    _, total_memory = cuda.mem_get_info()
-    total_memory_gb = total_memory / (1024**3)
-    all_pixel_memory_gb = 3*sparse_cuda_dict['rows'].nbytes/(1024**3) # memory consuming variables are rows, cols and intensities
-    if verbose >= 1:
-        logging.info("All pixel memory is {} GB; total GPU memory is {} GB".format(all_pixel_memory_gb, total_memory_gb))
-    if all_pixel_memory_gb > total_memory_gb*0.8:
-        nchunk_dtys = round(np.floor(all_pixel_memory_gb/(total_memory_gb*0.8))+1)
-        n_dtys = sparse_cuda_dict['dtys'].shape[0]
-        chunk_size_dtys = n_dtys//nchunk_dtys+1
-        chunk_dty_flag = True
-    else:
-        if verbose >= 1:
-            logging.info("OK, data can fit to GPU memory. I can compute all in one-shot")
-        nchunk_dtys = 1
-        n_dtys = sparse_cuda_dict['dtys'].shape[0]
-        chunk_size_dtys = sparse_cuda_dict['dtys'].shape[0]
-        chunk_dty_flag = False
-    if chunk_dty_flag:
+    dty_ranges = cuda_forward_comp._scoring_dty_ranges(sparse_cuda_dict, nr_rot, nr_hkl)
+    if len(dty_ranges) > 1:
         # Process data in chunks with optional garbage collection
         # chunk_size = int(0.95*max_grid_dim/(nr_hkl*2*25)) # add a factor of 0.95 for safety
         chunk_size = int(0.95*max_grid_dim/(nr_hkl*2*4)) # updated on Jan 7th, 2026
@@ -2064,10 +2047,10 @@ def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsm
             
             param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
                      p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
-                     p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, n_dtys, tol_pixel, int(f2scan)]
+                     p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, nr_dty, tol_pixel, int(f2scan)]
             totals = np.zeros((len(pos_chunk), 8), dtype=np.float64)
             for chunk in cuda_forward_comp._dty_chunks(sparse_cuda_dict, rot_start_each_dty,
-                                             is_um_by_default, chunk_size_dtys):
+                                             is_um_by_default, dty_ranges):
                 calculator = cuda_forward_comp._chunk_calculator(hkls, hkls_sf, hkls_weight, chunk,
                                                       rot_angles, RotDet, param)
                 try:
