@@ -901,6 +901,15 @@ def read_sparse_cuda(h5name, verbose=1, max_memory_gb=None):
     return sparse_cuda_dict
 
 
+def _read_sparse_scans(ds, f2scan, chunk_size, verbose):
+    """Convert sparse scans without writing an HDF5 cache."""
+    if verbose >= 1:
+        logging.info("Converting sparse scans to CUDA-compatible peaks ...")
+    if f2scan:
+        return read_sparse_from_f2scan(ds)
+    return read_sparse_from_all_scans(ds, chunk_size=chunk_size)
+
+
 def auto_load_sparse_cuda(ds, cuda_peakfile='sparse_cuda.h5', f2scan=False, chunk_size=50, verbose=1, max_memory_gb=None):
     """
     automatic reading and writing sparse_cuda peaks from sparse files
@@ -909,12 +918,7 @@ def auto_load_sparse_cuda(ds, cuda_peakfile='sparse_cuda.h5', f2scan=False, chun
     # read sparse file and convert to cuda-compatible peaks
     h5name = os.path.join(ds.analysispath, cuda_peakfile)
     if not os.path.exists(h5name):
-        if verbose >= 1:
-            logging.info("Reading sparse file and convert to cuda-compatible peaks ...")
-        if f2scan:
-            sparse_cuda_dict = read_sparse_from_f2scan(ds)
-        else:
-            sparse_cuda_dict = read_sparse_from_all_scans(ds, chunk_size=chunk_size)
+        sparse_cuda_dict = _read_sparse_scans(ds, f2scan, chunk_size, verbose)
         try:
             write_sparse_cuda(h5name, sparse_cuda_dict)
         except Exception as e:
@@ -983,7 +987,8 @@ def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=Non
         cuda_peakfile (str): cuda peaks filename excluding the analysis path
         verbose (int): 0, 1 or 2, verbose level
         prefiltered (bool): the file already holds filtered pixels and the g-vectors
-            are not needed; load it as it is instead of recomputing them
+            are not needed; load it as it is instead of recomputing them. If the
+            file is missing, warn and filter the source scans in memory.
         keep_derived (bool): keep gxyz, ds, eta_deg, dty_positions and rot_angles in
             the filtered result; the reconstruction path does not need them
         max_memory_gb (float): refuse to load a sparse file larger than this
@@ -992,15 +997,23 @@ def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=Non
     """
     ds = ImageD11.sinograms.dataset.load(dset_file)
 
-    # load all sparse pixels
-    sparse_cuda_dict = auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, f2scan=f2scan,
-                                             verbose=verbose, max_memory_gb=max_memory_gb)
     source = os.path.abspath(os.path.join(ds.analysispath, cuda_peakfile))
     if prefiltered:
-        check_prefiltered_sparse_cuda(sparse_cuda_dict, phase_str, dsmin=dsmin, dsmax=dsmax,
-                                      ds_tol=ds_tol, thres_int=thres_int, verbose=verbose)
-        sparse_cuda_dict['_sparse_source'] = source + " (prefiltered file)"
-        return sparse_cuda_dict
+        # Open directly so a missing file cannot be populated with raw pixels.
+        if os.path.exists(source):
+            sparse_cuda_dict = read_sparse_cuda(source, verbose, max_memory_gb=max_memory_gb)
+            check_prefiltered_sparse_cuda(sparse_cuda_dict, phase_str, dsmin=dsmin, dsmax=dsmax,
+                                          ds_tol=ds_tol, thres_int=thres_int, verbose=verbose)
+            sparse_cuda_dict['_sparse_source'] = source + " (prefiltered file)"
+            return sparse_cuda_dict
+        logging.warning("Prefiltered sparse file %s is missing. Filtering source scans in memory.",
+                        source)
+        sparse_cuda_dict = _read_sparse_scans(ds, f2scan, chunk_size, verbose)
+        source = os.path.abspath(dset_file) + " (dataset scan links)"
+    else:
+        sparse_cuda_dict = auto_load_sparse_cuda(
+            ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, f2scan=f2scan,
+            verbose=verbose, max_memory_gb=max_memory_gb)
 
     # filter sparse pixels
     sparse_cuda_dict_filtered = compute_gxyz_gpu(dset_file, phase_str, dsmin = dsmin, dsmax = dsmax, ds_tol = ds_tol, thres_int = thres_int,
