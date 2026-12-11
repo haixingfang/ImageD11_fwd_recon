@@ -178,6 +178,10 @@ __device__ void beam_attenuation(const float pos_lab[3], float Lsam2det, float d
 }
 
 
+#ifndef IMAGED11_DTY_CHUNK
+#define IMAGED11_DTY_CHUNK 0
+#endif
+
 #ifndef IMAGED11_SORTED_SPARSE_PIXELS
 #define IMAGED11_SORTED_SPARSE_PIXELS 0
 #endif
@@ -274,7 +278,7 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                           int const detysize, int const detzsize, float const BeamStopY0,
                           float const BeamStopY1, float const BeamStopZ0, float const BeamStopZ1,
                           int const flip_lr_flag, int const flip_ud_flag, float const int_factor, float const Rmax, float tol_pixel,
-                          int f2scan, float *Out)
+                          int f2scan, const float *chunk, float *Out)
 {
     // temp parameters during computation
     float omega, Glen;
@@ -293,6 +297,17 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
     const float rot_step = (rot_angles[nr_rot-1] - rot_angles[0]) / (nr_rot-1);
     const float dty_step = (dty_positions[nr_dty-1] - dty_positions[0]) / (nr_dty-1);
     
+#if IMAGED11_DTY_CHUNK
+    const int owned_start = (int)chunk[0];
+    const int owned_stop = (int)chunk[1];
+    const int global_count = (int)chunk[2];
+    const float global_origin = chunk[3];
+    const float global_step = (chunk[4] - global_origin) / (global_count - 1);
+#else
+    const float global_origin = dty_positions[0];
+    const float global_step = dty_step;
+#endif
+
     float dty, denom1, denom2;
     int dty_ind;
     float dty_proj;
@@ -460,20 +475,35 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                     !(pixel_det[0]>=BeamStopY0 && pixel_det[0]<=BeamStopY1 && 
                         pixel_det[1]>=BeamStopZ0 && pixel_det[1]<=BeamStopZ1)){                   
                     
-                    Out[0] += 1*hkls_weight[j]; // Nr_simu
+#if !IMAGED11_DTY_CHUNK
+                    Out[0] += hkls_weight[j];
+#endif
 
                     // find dty indices
                     if (f2scan == 1)
                         // f2scan is continuously moving dty, so each dty is in the middle of a dty bin, it must shift half step
-                        if (dty_step < 0.0f) {
-                            dty_proj = (dty*1000 - dty_positions[0]) / dty_step - 0.5f;
+                        if (global_step < 0.0f) {
+                            dty_proj = (dty*1000 - global_origin) / global_step - 0.5f;
                             }
                         else {
-                            dty_proj = (dty*1000 - dty_positions[0]) / dty_step + 0.5f;
+                            dty_proj = (dty*1000 - global_origin) / global_step + 0.5f;
                         }
                     else
-                        dty_proj = (dty*1000 - dty_positions[0]) / dty_step;
+                        dty_proj = (dty*1000 - global_origin) / global_step;
                     
+#if IMAGED11_DTY_CHUNK
+                    if (!isfinite(dty_proj) || dty_proj < 0.0f ||
+                        dty_proj > (float)(global_count - 1)) {
+                        // Preserve the full-grid denominator for unmeasured translations.
+                        if (owned_start == 0) Out[0] += hkls_weight[j];
+                        continue;
+                    }
+                    const int owner_row = (int)floorf(dty_proj);
+                    if (owner_row < owned_start || owner_row >= owned_stop) continue;
+                    Out[0] += hkls_weight[j];
+                    dty_proj -= owned_start;
+#endif
+
                     // No experimental support outside the measured translation range
                     if (!isfinite(dty_proj) || dty_proj < 0.0f || dty_proj > (float)(nr_dty - 1)) {
                         continue;
@@ -541,7 +571,12 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                                 EndInd_left = dty_indices[dty_ind+1];
                             }
                             else {
+#if IMAGED11_DTY_CHUNK
+                                EndInd_left = owned_start + dty_ind < global_count - 1
+                                    ? dty_indices[dty_ind+1] : StartInd_left;
+#else
                                 EndInd_left = StartInd_left;
+#endif
                             }
                         }
 
@@ -556,7 +591,12 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                                 EndInd_right = dty_indices[dty_ind+1];
                             }
                             else {
+#if IMAGED11_DTY_CHUNK
+                                EndInd_right = owned_start + dty_ind < global_count - 1
+                                    ? dty_indices[dty_ind+1] : StartInd_right;
+#else
                                 EndInd_right = StartInd_right;
+#endif
                             }
                         }
                         // Matching in BOTH rotation space and detector space
@@ -656,13 +696,22 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                 } // end for expected pixels on the detector
                 else {
                   // add the intensity penalty term
-                  int_penalty_sum[2] += int_pred;
+#if IMAGED11_DTY_CHUNK
+                  if (owned_start == 0)
+#endif
+                      int_penalty_sum[2] += int_pred;
                 } // end for expected pixels on the detector
             l2norm += (int_pred - int_exp) * (int_pred - int_exp);
             } // end if for valid or not of an omega solution
         } // end loop for all omega solutions
     } // end loop for all the hkl families
     
+#if IMAGED11_DTY_CHUNK
+    for (int i = 0; i < 3; ++i) {
+        Out[2 + i] = int_sum[i];
+        Out[5 + i] = int_penalty_sum[i];
+    }
+#else
     // calculate completeness
     if (Out[0] > 0)
         Out[2] = Out[1]/Out[0];
@@ -679,6 +728,7 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
         }
     else
         Out[3] = 0.0;
+#endif
 }
 
 /*
@@ -749,7 +799,7 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
 
             // Calculate output offset for this position
             
-            const int output_offset = idx * 4;
+            const int output_offset = idx * (IMAGED11_DTY_CHUNK ? 8 : 4);
             float* position_output = &Output[output_offset];
 
             // Call ForwardComp with pre-allocated output section
@@ -757,7 +807,7 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                         dty_positions, rot_angles, rot_start_each_dty, RotDet, nr_hkl, nr_rot, nr_dty, y0, Lsam2det,
                         dety00, detz00, dety0, detz0, Klen, pixelysize, pixelzsize, detysize, detzsize,
                         BeamStopY0, BeamStopY1, BeamStopZ0, BeamStopZ1, flip_lr_flag, flip_ud_flag, int_factor,
-                        Rmax, tol_pixel, f2scan, position_output);
+                        Rmax, tol_pixel, f2scan, IMAGED11_DTY_CHUNK ? param + 24 : NULL, position_output);
         } // end loop for all the UB associated with all the positions
 }
 
@@ -820,12 +870,14 @@ __global__ void forward_voxel_kernel(
     float yn = voxel_list[voxel_id*5 + 1];
     float zn = voxel_list[voxel_id*5 + 2];
 
+#if !IMAGED11_DTY_CHUNK
     Output[voxel_id*10+0] = xn;
     Output[voxel_id*10+1] = yn;
     Output[voxel_id*10+2] = zn;
     Output[voxel_id*10+3] = voxel_list[voxel_id*5+3]; // old completeness value
     Output[voxel_id*10+4] = voxel_list[voxel_id*5+4]; // old int_corr
             
+#endif
     float pos[3];
     const int dim_x = (int)param[23];
     const int dim_y = (int)param[24];
@@ -852,7 +904,11 @@ __global__ void forward_voxel_kernel(
             B[j] = Bs[u*9 + j];
         }
 
+#if IMAGED11_DTY_CHUNK
+        float *Out = &Output[((size_t)voxel_id * nr_Us + u) * 8];
+#else
         float Out[4];
+#endif
 
         ForwardComp(
             pos, U, S, B, hkl, hkls_sf, hkls_weight,
@@ -868,8 +924,9 @@ __global__ void forward_voxel_kernel(
             param[12], param[13], param[14], param[15],
             (int)param[19], (int)param[20],
             param[17], param[18], param[22], param[28],
-            Out);
+            IMAGED11_DTY_CHUNK ? param + 29 : NULL, Out);
 
+#if !IMAGED11_DTY_CHUNK
         if (Out[2] > best_comp) {
             best_comp = Out[2];
             best_a = Out[0];
@@ -877,7 +934,9 @@ __global__ void forward_voxel_kernel(
             best_c = Out[3];
             best_idx = u;
         }
+#endif
     }
+#if !IMAGED11_DTY_CHUNK
 
     // --- warp reduction ---
     warpReduceMax(best_comp, best_a, best_b, best_c, best_idx);
@@ -938,6 +997,7 @@ __global__ void forward_voxel_kernel(
             Output[voxel_id*10 + 9] = (float)best_idx;
         }
     }
+#endif
 }
 
 """
@@ -1009,15 +1069,18 @@ def _sparse_pixels_are_sorted(pixel_y, pixel_z, dty_indices, nnzs_sum, nr_rot, n
 
 
 class ForwardComp:
-    def __init__(self):
-        """Initialize the CUDA kernel once"""
+    def __init__(self, _use_dty_chunk=False):
+        """Initialize the CUDA scoring kernels."""
+        self._use_dty_chunk = _use_dty_chunk
         self._sorted_pixel_search = False
+        self._dty_chunk = _use_dty_chunk
+        self.allocated_memory = []
+        self.sparse_data_allocated = False
         try:
-            self.mod = SourceModule(cuda_code)
+            source = "#define IMAGED11_DTY_CHUNK 1\n" + cuda_code if _use_dty_chunk else cuda_code
+            self.mod = SourceModule(source)
             self.kernel = self.mod.get_function("forward_comp_kernel")
             self.kernel_voxel = self.mod.get_function("forward_voxel_kernel")
-            self.allocated_memory = []
-            self.sparse_data_allocated = False
         except Exception as e:
             print("CUDA compilation error: {}".format(e))
             self.kernel = None
@@ -1059,14 +1122,19 @@ class ForwardComp:
         self.pixel_exp_int = np.ascontiguousarray(pixel_exp_int.astype(np.uint16).flatten())
         self.dty_positions = np.ascontiguousarray(dty_positions.astype(np.float32).flatten())
         self.rot_angles = np.ascontiguousarray(rot_angles.astype(np.float32))
-        self.rot_start_each_dty = np.ascontiguousarray(rot_start_each_dty.astype(np.float32))
+        self.rot_start_each_dty = np.ascontiguousarray(rot_start_each_dty.astype(np.float32).reshape(-1))
         self.RotDet = np.ascontiguousarray(RotDet.astype(np.float32).flatten())
         self.param = np.ascontiguousarray(param.astype(np.float32))
         sorted_pixels = _sparse_pixels_are_sorted(
-            self.pixel_exp_y, self.pixel_exp_z, self.dty_indices, self.nnzs_sum,
+            self.pixel_exp_y, self.pixel_exp_z, self.dty_indices[:int(self.param[21])], self.nnzs_sum,
             int(self.param[1]), int(self.param[21]))
-        if sorted_pixels != self._sorted_pixel_search:
+        if self.rot_start_each_dty.shape != self.dty_positions.shape:
+            raise ValueError("Expected one omega origin per loaded dty row")
+        dty_chunk = self._use_dty_chunk
+        if sorted_pixels != self._sorted_pixel_search or dty_chunk != self._dty_chunk:
             source = cuda_code
+            if dty_chunk:
+                source = "#define IMAGED11_DTY_CHUNK 1\n" + source
             if sorted_pixels:
                 source = "#define IMAGED11_SORTED_SPARSE_PIXELS 1\n" + source
             module = SourceModule(source)
@@ -1076,6 +1144,7 @@ class ForwardComp:
             self.kernel = kernel
             self.kernel_voxel = kernel_voxel
             self._sorted_pixel_search = sorted_pixels
+            self._dty_chunk = dty_chunk
         
         # Allocate device memory for the inputs
         self.d_hkl = cuda.mem_alloc(self.hkl.nbytes)
@@ -1154,7 +1223,8 @@ class ForwardComp:
             raise ValueError("Bs size mismatch: expected {}, got {}".format(nr_pos*9, len(Bs)))
         
         # Output array for current chunk
-        output = np.zeros((nr_pos * 4), dtype='float32')
+        columns = 8 if self._dty_chunk else 4
+        output = np.zeros((nr_pos * columns), dtype='float32')
         
         # Allocate device memory for chunk-specific data
         d_pos = cuda.mem_alloc(pos.nbytes)
@@ -1201,7 +1271,7 @@ class ForwardComp:
         self.allocated_memory = [m for m in self.allocated_memory if m not in chunk_memory]
         
         # Reshape output to (nr_pos * 4)
-        fwd_comp = output.reshape(-1, 4)
+        fwd_comp = output.reshape(-1, columns)
         
         return fwd_comp
 
@@ -1245,7 +1315,8 @@ class ForwardComp:
             raise ValueError("Bs size mismatch: expected {}, got {}".format(nr_Us*9, len(Bs)))
         
         # Output array for current chunk
-        output = np.zeros((nr_voxel * 10), dtype='float32')
+        output_shape = (nr_voxel, nr_Us, 8) if self._dty_chunk else (nr_voxel, 10)
+        output = np.zeros(output_shape, dtype='float32')
         
         # Allocate device memory for chunk-specific data
         d_voxel_list = cuda.mem_alloc(voxel_list.nbytes)
@@ -1304,10 +1375,7 @@ class ForwardComp:
         # Remove from allocated_memory list
         self.allocated_memory = [m for m in self.allocated_memory if m not in chunk_memory]
         
-        # Reshape output to (nr_voxel * 10)
-        fwd_voxel = output.reshape(-1, 10)
-        
-        return fwd_voxel
+        return output
 
 
 def plot_comp_map(DS, fwd_comp_map, fwd_int_corr_map=None):
@@ -1630,6 +1698,72 @@ def get_hkls_weight(twin_recon, crystal_system, hkls):
     return hkls_weight
 
 
+def _dty_chunks(sparse, omega_origins, is_um, chunk_size):
+    """Yield sparse slices with an upper halo and the global translation grid."""
+    dtys = sparse['dtys'] if is_um else sparse['dtys'] * 1000
+    count = len(dtys)
+    offsets = sparse['dty_indices']
+    nr_rot = sparse['nr_rot_per_dty']
+    for start in range(0, count, chunk_size):
+        stop = min(start + chunk_size, count)
+        load_stop = min(stop + 1, count)
+        first_pixel = int(offsets[start].item())
+        last_pixel = (int(offsets[load_stop].item()) if load_stop < count
+                      else len(sparse['rows']))
+        pixels = slice(first_pixel, last_pixel)
+        chunk = [start, stop, count, dtys[0], dtys[-1]]
+        # Keep the last omega frame in the halo row addressable.
+        chunk_offsets = np.append(offsets[start:load_stop] - first_pixel,
+                                  last_pixel - first_pixel)
+        yield (chunk_offsets,
+               sparse['nnzs_sum'][start * nr_rot:load_stop * nr_rot],
+               sparse['cols'][pixels], sparse['rows'][pixels],
+               sparse['intensities'][pixels], dtys[start:load_stop],
+               omega_origins[start:load_stop], chunk)
+
+
+def _chunk_calculator(hkls, hkls_sf, hkls_weight, chunk, rot_angles, RotDet, param):
+    """Allocate one translation chunk using the additive CUDA output layout."""
+    offsets, nnzs, cols, rows, intensities, dtys, origins, geometry = chunk
+    param = np.append(param, geometry)
+    param[21] = len(dtys)
+    calculator = ForwardComp(_use_dty_chunk=True)
+    try:
+        calculator.allocate_sparse_data(hkls, hkls_sf, hkls_weight, offsets, nnzs,
+                                        cols, rows, intensities, dtys, rot_angles,
+                                        origins, RotDet, param)
+    except Exception:
+        calculator.cleanup()
+        raise
+    return calculator
+
+
+def _finalize_chunk_scores(totals):
+    """Normalize reflection counts and intensity statistics after summing chunks."""
+    scores = np.zeros(totals.shape[:-1] + (4,), dtype=np.float32)
+    scores[..., :2] = totals[..., :2]
+    predicted, matched, cross, observed_sq, predicted_sq, overlap, observed, expected = np.moveaxis(totals, -1, 0)
+    np.divide(matched, predicted, out=scores[..., 2], where=predicted > 0)
+    valid = (observed_sq > 0) & (predicted_sq > 0)
+    scores[..., 3][valid] = (cross[valid] / (np.sqrt(observed_sq[valid]) *
+                                            np.sqrt(predicted_sq[valid])) *
+                             (2 * overlap[valid] / (observed[valid] + expected[valid])))
+    return scores
+
+
+def _select_chunk_voxels(voxels, scores, intensity_drop_off):
+    """Select a single orientation per voxel from the combined scores."""
+    best = np.argmax(scores[..., 2], axis=1)
+    selected = scores[np.arange(len(voxels)), best]
+    output = np.empty((len(voxels), 10), dtype=np.float32)
+    output[:, :5] = voxels
+    output[:, 5:8] = selected[:, [0, 1, 3]]
+    output[:, 8] = ((selected[:, 2] > voxels[:, 3]) &
+                    (selected[:, 3] > voxels[:, 4] * (1 - intensity_drop_off)))
+    output[:, 9] = best
+    return output
+
+
 def ds_fwd_comp(dset_file, phase_str, grainmap_file = None, dsmax = None, ds_tol = 0.005, y0 = 0, is_um_by_default = True, int_factor = 100.0, tol_pixel = 0.5, SF_normalized = None,
                 max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, twin_recon = False, plot_flag = True, verbose=1):
     """
@@ -1775,10 +1909,6 @@ def ds_fwd_comp(dset_file, phase_str, grainmap_file = None, dsmax = None, ds_tol
         n_dtys = sparse_cuda_dict['dtys'].shape[0]
         chunk_size_dtys = sparse_cuda_dict['dtys'].shape[0]
         chunk_dty_flag = False
-    if is_um_by_default:
-        dty_middle = sparse_cuda_dict['dtys'][n_dtys//2]
-    else:
-        dty_middle = sparse_cuda_dict['dtys'][n_dtys//2] * 1000
     if chunk_dty_flag:
         # Process data in chunks with optional garbage collection
         # chunk_size = int(0.95*max_grid_dim/(nr_hkl*2*25)) # add a factor of 0.95 for safety
@@ -1802,62 +1932,19 @@ def ds_fwd_comp(dset_file, phase_str, grainmap_file = None, dsmax = None, ds_tol
             U_chunk = U_list[start_idx:end_idx, :]
             B_chunk = B_list[start_idx:end_idx, :]
             
-            output_comp_chunk_temp = []
-            print("i_dty, start_dty, end_dty:")
-            for i_dty in range(nchunk_dtys):
-                start_dty = i_dty*chunk_size_dtys
-                end_dty = min((i_dty + 1) * chunk_size_dtys, n_dtys)
-                print(i_dty, start_dty, end_dty)
-                if i_dty < nchunk_dtys-1:
-                    rows_start = sparse_cuda_dict['dty_indices'][start_dty][0]
-                    rows_end = sparse_cuda_dict['dty_indices'][end_dty][0]
-                else:
-                    rows_start = sparse_cuda_dict['dty_indices'][start_dty][0]
-                    rows_end = sparse_cuda_dict['rows'].shape[0]
-                rows_temp = sparse_cuda_dict['rows'][rows_start:rows_end]
-                cols_temp = sparse_cuda_dict['cols'][rows_start:rows_end]
-                intensities_temp = sparse_cuda_dict['intensities'][rows_start:rows_end]
-        
-                if i_dty < nchunk_dtys-1:
-                    nnzs_start = start_dty*sparse_cuda_dict['nr_rot_per_dty']
-                    nnzs_end = end_dty*sparse_cuda_dict['nr_rot_per_dty']
-                else:
-                    nnzs_start = start_dty*sparse_cuda_dict['nr_rot_per_dty']
-                    nnzs_end = sparse_cuda_dict['nnzs'].shape[0]
-                nnzs_temp = sparse_cuda_dict['nnzs'][nnzs_start:nnzs_end]
-                nnzs_sum_temp = sparse_cuda_dict['nnzs_sum'][nnzs_start:nnzs_end]
-                dty_indices_temp = sparse_cuda_dict['dty_indices'][start_dty: end_dty] - sparse_cuda_dict['dty_indices'][start_dty]
-                if is_um_by_default:
-                    dtys_temp = sparse_cuda_dict['dtys'][start_dty:end_dty]      # [um]
-                else:
-                    dtys_temp = sparse_cuda_dict['dtys'][start_dty:end_dty]*1000 # [um]
-                rots_temp = sparse_cuda_dict['rots'][nnzs_start:nnzs_end]
-    
-                # process each chunk of dtys
-                nr_dty = dtys_temp.shape[0]
-                param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
-                         p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
-                         p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, nr_dty, tol_pixel, int(f2scan)]
-                param = np.asarray(param, dtype='float')
-            
-                # Initialize CUDA calculator and allocate sparse data once
-                cuda_fwd_comp = ForwardComp()
-                cuda_fwd_comp.allocate_sparse_data(
-                    hkls, hkls_sf, hkls_weight, dty_indices_temp, nnzs_sum_temp, cols_temp, rows_temp, intensities_temp,
-                    dtys_temp, rot_angles, rot_start_each_dty, RotDet, param
-                )
-                # Process chunk
-                output_comp_chunk_dty = cuda_fwd_comp.run(pos_chunk, U_chunk, S, B_chunk)
-                output_comp_chunk_temp.append(output_comp_chunk_dty)
-                # Cleanup GPU memory
-                cuda_fwd_comp.cleanup()
-            # merge the output from different chunks of dtys
-            output_comp_chunk = np.sum(output_comp_chunk_temp, axis=0)
-            output_comp_chunk = output_comp_chunk.astype(np.float32)
-            output_comp_chunk[:, 2] = 0.0
-            ind_eff = output_comp_chunk[:,0]>0
-            output_comp_chunk[ind_eff,2] = output_comp_chunk[ind_eff,1] / output_comp_chunk[ind_eff,0]            
-            # assemble all voxels chunk
+            param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
+                     p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
+                     p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, n_dtys, tol_pixel, int(f2scan)]
+            totals = np.zeros((len(pos_chunk), 8), dtype=np.float64)
+            for chunk in _dty_chunks(sparse_cuda_dict, rot_start_each_dty,
+                                             is_um_by_default, chunk_size_dtys):
+                calculator = _chunk_calculator(hkls, hkls_sf, hkls_weight, chunk,
+                                                      rot_angles, RotDet, param)
+                try:
+                    totals += calculator.run(pos_chunk, U_chunk, S, B_chunk)
+                finally:
+                    calculator.cleanup()
+            output_comp_chunk = _finalize_chunk_scores(totals)
             all_outputs_comp.append(output_comp_chunk)
     else:
         # compute in one-shot without the need to chunk dtys
@@ -2160,13 +2247,11 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
         n_dtys = sparse_cuda_dict['dtys'].shape[0]
         chunk_size_dtys = sparse_cuda_dict['dtys'].shape[0]
         chunk_dty_flag = False
-    if is_um_by_default:
-        dty_middle = sparse_cuda_dict['dtys'][n_dtys//2]
-    else:
-        dty_middle = sparse_cuda_dict['dtys'][n_dtys//2] * 1000
     if chunk_dty_flag:
         # Process data in chunks with optional garbage collection
         chunk_size = int(0.95*max_grid_dim/(nr_hkl*2*5)) # was 10
+        bytes_per_voxel = (np.asarray(Us).size // 9) * 8 * np.dtype(np.float32).itemsize
+        chunk_size = max(1, min(chunk_size, (32 * 1024**2) // max(1, bytes_per_voxel)))
         n_voxels = voxel_list.shape[0]
         n_chunks = (n_voxels + chunk_size - 1) // chunk_size
         
@@ -2184,68 +2269,21 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
             # Extract chunk
             voxel_list_chunk = voxel_list[start_idx:end_idx, :]
             
-            output_comp_chunk_temp = []
-            print("i_dty, start_dty, end_dty:")
-            for i_dty in range(nchunk_dtys):
-                start_dty = i_dty*chunk_size_dtys
-                end_dty = min((i_dty + 1) * chunk_size_dtys, n_dtys)
-                print(i_dty, start_dty, end_dty)
-                if i_dty < nchunk_dtys-1:
-                    rows_start = sparse_cuda_dict['dty_indices'][start_dty][0]
-                    rows_end = sparse_cuda_dict['dty_indices'][end_dty][0]
-                else:
-                    rows_start = sparse_cuda_dict['dty_indices'][start_dty][0]
-                    rows_end = sparse_cuda_dict['rows'].shape[0]
-                rows_temp = sparse_cuda_dict['rows'][rows_start:rows_end]
-                cols_temp = sparse_cuda_dict['cols'][rows_start:rows_end]
-                intensities_temp = sparse_cuda_dict['intensities'][rows_start:rows_end]
-        
-                if i_dty < nchunk_dtys-1:
-                    nnzs_start = start_dty*sparse_cuda_dict['nr_rot_per_dty']
-                    nnzs_end = end_dty*sparse_cuda_dict['nr_rot_per_dty']
-                else:
-                    nnzs_start = start_dty*sparse_cuda_dict['nr_rot_per_dty']
-                    nnzs_end = sparse_cuda_dict['nnzs'].shape[0]
-                nnzs_temp = sparse_cuda_dict['nnzs'][nnzs_start:nnzs_end]
-                nnzs_sum_temp = sparse_cuda_dict['nnzs_sum'][nnzs_start:nnzs_end]
-                dty_indices_temp = sparse_cuda_dict['dty_indices'][start_dty: end_dty] - sparse_cuda_dict['dty_indices'][start_dty]
-                if is_um_by_default:
-                    dtys_temp = sparse_cuda_dict['dtys'][start_dty:end_dty]
-                else:
-                    dtys_temp = sparse_cuda_dict['dtys'][start_dty:end_dty]*1000
-                rots_temp = sparse_cuda_dict['rots'][nnzs_start:nnzs_end]
-    
-                # process each chunk of dtys
-                nr_dty = dtys_temp.shape[0]
-                param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
-                         p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
-                         p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, nr_dty, tol_pixel,
-                         dims[0], dims[1], dims[2], voxel_size, intensity_drop_off, int(f2scan)]
-                param = np.asarray(param, dtype='float')
-            
-                # Initialize CUDA calculator and allocate sparse data once
-                cuda_fwd_comp = ForwardComp()
-                cuda_fwd_comp.allocate_sparse_data(
-                    hkls, hkls_sf, hkls_weight, dty_indices_temp, nnzs_sum_temp, cols_temp, rows_temp, intensities_temp,
-                    dtys_temp, rot_angles, rot_start_each_dty, RotDet, param
-                )
-                # Process chunk
-                output_comp_chunk_dty = cuda_fwd_comp.run_fwd_voxel(voxel_list_chunk, Us, S, Bs)
-                output_comp_chunk_temp.append(output_comp_chunk_dty)
-                # Cleanup GPU memory
-                cuda_fwd_comp.cleanup()
-            # merge the output from different chunks of dtys
-            output_comp_chunk = np.zeros_like(output_comp_chunk_dty)
-            # [x y z old_comp old_int_corr Nr_simu Nr_inter int_corr flag_to_accpect_index indice_of_U]
-            output_comp_chunk[:,0:5] = output_comp_chunk_temp[-1][:,0:5]
-            output_comp_chunk = sum(arr[:, [5, 6, 7]] for arr in output_comp_chunk_temp)
-
-            # get the flag for accpecting the indexing
-            condition = (output_comp_chunk[:, 5] != 0) & ((output_comp_chunk[:, 6] / output_comp_chunk[:, 5]) > output_comp_chunk[:, 3]) & (output_comp_chunk[:, 7] > output_comp_chunk[:, 4]*(1-intensity_drop_off))
-            output_comp_chunk[condition, 8] = 1
-            output_comp_chunk[:,9] = output_comp_chunk_temp[-1][:,9]
-
-            # assemble all voxels chunk
+            param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
+                     p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
+                     p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, n_dtys, tol_pixel,
+                     dims[0], dims[1], dims[2], voxel_size, intensity_drop_off, int(f2scan)]
+            totals = np.zeros((len(voxel_list_chunk), np.asarray(Us).size // 9, 8), dtype=np.float64)
+            for chunk in _dty_chunks(sparse_cuda_dict, rot_start_each_dty,
+                                             is_um_by_default, chunk_size_dtys):
+                calculator = _chunk_calculator(hkls, hkls_sf, hkls_weight, chunk,
+                                                      rot_angles, RotDet, param)
+                try:
+                    totals += calculator.run_fwd_voxel(voxel_list_chunk, Us, S, Bs)
+                finally:
+                    calculator.cleanup()
+            output_comp_chunk = _finalize_chunk_scores(totals)
+            output_comp_chunk = _select_chunk_voxels(voxel_list_chunk, output_comp_chunk, intensity_drop_off)
             all_outputs_comp.append(output_comp_chunk)
     else:
         # compute in one-shot without the need to chunk dtys

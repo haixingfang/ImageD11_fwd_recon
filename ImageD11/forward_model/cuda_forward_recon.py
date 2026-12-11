@@ -2036,10 +2036,6 @@ def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsm
         n_dtys = sparse_cuda_dict['dtys'].shape[0]
         chunk_size_dtys = sparse_cuda_dict['dtys'].shape[0]
         chunk_dty_flag = False
-    if is_um_by_default:
-        dty_middle = sparse_cuda_dict['dtys'][n_dtys//2]
-    else:
-        dty_middle = sparse_cuda_dict['dtys'][n_dtys//2] * 1000
     if chunk_dty_flag:
         # Process data in chunks with optional garbage collection
         # chunk_size = int(0.95*max_grid_dim/(nr_hkl*2*25)) # add a factor of 0.95 for safety
@@ -2066,72 +2062,26 @@ def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsm
             U_chunk = U_list[start_idx:end_idx, :]
             B_chunk = B_list[start_idx:end_idx, :]
             
-            output_comp_chunk_temp = []
-            print("i_dty, start_dty, end_dty:")
-            for i_dty in range(nchunk_dtys):
-                start_dty = i_dty*chunk_size_dtys
-                end_dty = min((i_dty + 1) * chunk_size_dtys, n_dtys)
-                print(i_dty, start_dty, end_dty)
-                if i_dty < nchunk_dtys-1:
-                    rows_start = sparse_cuda_dict['dty_indices'][start_dty][0]
-                    rows_end = sparse_cuda_dict['dty_indices'][end_dty][0]
-                else:
-                    rows_start = sparse_cuda_dict['dty_indices'][start_dty][0]
-                    rows_end = sparse_cuda_dict['rows'].shape[0]
-                rows_temp = sparse_cuda_dict['rows'][rows_start:rows_end]
-                cols_temp = sparse_cuda_dict['cols'][rows_start:rows_end]
-                intensities_temp = sparse_cuda_dict['intensities'][rows_start:rows_end]
-        
-                if i_dty < nchunk_dtys-1:
-                    nnzs_start = start_dty*sparse_cuda_dict['nr_rot_per_dty']
-                    nnzs_end = end_dty*sparse_cuda_dict['nr_rot_per_dty']
-                else:
-                    nnzs_start = start_dty*sparse_cuda_dict['nr_rot_per_dty']
-                    nnzs_end = sparse_cuda_dict['nnzs'].shape[0]
-                nnzs_temp = sparse_cuda_dict['nnzs'][nnzs_start:nnzs_end]
-                nnzs_sum_temp = sparse_cuda_dict['nnzs_sum'][nnzs_start:nnzs_end]
-                dty_indices_temp = sparse_cuda_dict['dty_indices'][start_dty: end_dty] - sparse_cuda_dict['dty_indices'][start_dty]
-                dtys_temp = sparse_cuda_dict['dtys'][start_dty:end_dty]
-                rots_temp = sparse_cuda_dict['rots'][nnzs_start:nnzs_end]
-    
-                # process each chunk of dtys
-                nr_dty = dtys_temp.shape[0]
-                param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
-                         p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
-                         p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, nr_dty, tol_pixel, dty_middle]
-                param = np.asarray(param, dtype='float')
-            
-                # Initialize CUDA calculator and allocate sparse data once
-                cuda_fwd_comp = cuda_forward_comp.ForwardComp()
-                if is_um_by_default:
-                    cuda_fwd_comp.allocate_sparse_data(
-                        hkls, hkls_sf, hkls_weight, dty_indices_temp, nnzs_sum_temp, cols_temp, rows_temp, intensities_temp,
-                        dtys_temp, rot_angles, rot_start_each_dty, RotDet, param
-                    )
-                else:
-                    cuda_fwd_comp.allocate_sparse_data(
-                        hkls, hkls_sf, hkls_weight, dty_indices_temp, nnzs_sum_temp, cols_temp, rows_temp, intensities_temp,
-                        dtys_temp*1000, rot_angles, rot_start_each_dty, RotDet, param
-                    )
-                # Process chunk
-                output_comp_chunk_dty = cuda_fwd_comp.run(pos_chunk, U_chunk, S, B_chunk)
-                output_comp_chunk_temp.append(output_comp_chunk_dty)
-                # Cleanup GPU memory
-                cuda_fwd_comp.cleanup()
-            # merge the output from different chunks of dtys
-            output_comp_chunk = np.zeros_like(output_comp_chunk_dty)
-            output_comp_chunk = sum(arr[:, [0, 1, 3]] for arr in output_comp_chunk_temp)
-            ind_eff = output_comp_chunk[:,0]>0
-            output_comp_chunk[ind_eff,2] = output_comp_chunk[ind_eff,1] / output_comp_chunk[ind_eff,0]
-            
-            # assemble all voxels chunk
+            param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
+                     p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
+                     p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, n_dtys, tol_pixel, int(f2scan)]
+            totals = np.zeros((len(pos_chunk), 8), dtype=np.float64)
+            for chunk in cuda_forward_comp._dty_chunks(sparse_cuda_dict, rot_start_each_dty,
+                                             is_um_by_default, chunk_size_dtys):
+                calculator = cuda_forward_comp._chunk_calculator(hkls, hkls_sf, hkls_weight, chunk,
+                                                      rot_angles, RotDet, param)
+                try:
+                    totals += calculator.run(pos_chunk, U_chunk, S, B_chunk)
+                finally:
+                    calculator.cleanup()
+            output_comp_chunk = cuda_forward_comp._finalize_chunk_scores(totals)
             all_outputs_comp.append(output_comp_chunk)
     else:
         # compute in one-shot without the need to chunk dtys
         # it is also runnable by the chunking but decide to separate the code for readability
         param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
                  p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
-                 p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, nr_dty, tol_pixel, dty_middle]
+                 p['BeamStopZ'][0], p['BeamStopZ'][1], y0, int_factor, Rmax, flip_lr_flag, flip_ud_flag, nr_dty, tol_pixel, int(f2scan)]
         param = np.asarray(param, dtype='float')
         # Initialize CUDA calculator and allocate sparse data once
         cuda_fwd_comp = cuda_forward_comp.ForwardComp()
