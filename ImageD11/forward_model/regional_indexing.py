@@ -35,7 +35,7 @@ def score_adaptive_region(DS, region_mask, seed_yx, orientation_batches, score, 
         min_completeness: Minimum candidate completeness that triggers expansion.
         verbose: Logging level.
     Returns:
-        DS: Updated grain map with the original batch-major label ordering.
+        DS: Grain map updated in fully scored tiles, with the original batch-major label ordering.
     """
     region_mask = np.asarray(region_mask, dtype=bool)
     if region_mask.ndim != 3 or region_mask.shape[0] != 1:
@@ -62,6 +62,14 @@ def score_adaptive_region(DS, region_mask, seed_yx, orientation_batches, score, 
     # Include a probe in each occupied tile, even if a narrow mask misses the grid.
     _, representatives = np.unique(tiles[yy, xx], return_index=True)
     pending[yy[representatives], xx[representatives]] = True
+
+    # The scorer writes in place. Save only the original values at scout voxels
+    # so tiles left partly scored can keep their pre-seed state.
+    probe_y, probe_x = np.where(pending & ~core)
+    voxel_keys = ('labels', 'completeness', 'intensity', 'nuniq', 'U', 'B')
+    previous = {}
+    if DS is not None:
+        previous = {key: DS[key][0, probe_y, probe_x] for key in voxel_keys if key in DS}
 
     visited = np.zeros_like(region)
     support = np.zeros_like(region)
@@ -101,6 +109,21 @@ def score_adaptive_region(DS, region_mask, seed_yx, orientation_batches, score, 
             pending = remaining
             if verbose >= 0:
                 logging.info('Adaptive frontier stayed active. Finishing the fixed region in one wave.')
+
+    partial_tiles = np.zeros(nr_tiles, dtype=bool)
+    partial_tiles[tiles[remaining]] = True
+    discard = partial_tiles[tiles[probe_y, probe_x]]
+    if np.any(discard):
+        drop_y, drop_x = probe_y[discard], probe_x[discard]
+        nr_discarded = np.count_nonzero(np.any(accepted[:, drop_y, drop_x], axis=0))
+        for key in voxel_keys:
+            if key in previous:
+                DS[key][0, drop_y, drop_x] = previous[key][discard]
+            elif key in DS:
+                DS[key][0, drop_y, drop_x] = -1 if key == 'labels' else np.nan
+        accepted[:, drop_y, drop_x] = False
+        if verbose >= 0 and nr_discarded:
+            logging.info('Discarded {} probe-only voxel updates in partially scored tiles.'.format(nr_discarded))
 
     # Labels are subsequently used to order merging. Replay only the accepted
     # label assignments, in orientation-batch and then (y, x) order.
