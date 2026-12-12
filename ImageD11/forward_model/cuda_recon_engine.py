@@ -154,6 +154,37 @@ def _kernel_source():
     raise ValueError("Expected cuda_code literal in cuda_forward_comp.py")
 
 
+def _prepare_regional_reflections(cuda, kernel, Us, S, Bs, hkls, rot_angles, param,
+                                  nr_Us, nr_hkl, nr_voxels, budget=None):
+    """Allocate and fill the request's GPU reflection table, if useful and affordable.
+    Args:
+        cuda, kernel: PyCUDA driver and preparation kernel in the current context.
+        Us, S, Bs, hkls, rot_angles, param: Existing device input buffers.
+        nr_Us, nr_hkl, nr_voxels: Candidate, reflection and voxel counts.
+        budget: Optional remaining workspace allowance in bytes.
+    Returns:
+        table: Owned device allocation, or None for on-the-fly GPU scoring.
+    """
+    if nr_voxels < 2 or nr_Us < 1 or nr_hkl < 1 or os.environ.get("IMAGED11_CACHE_REGIONAL_REFLECTIONS") == "0":
+        return None
+    pairs = nr_Us * nr_hkl
+    # Two omega solutions, eight float32 fields per solution (see the CUDA layout).
+    size = pairs * 2 * 8 * np.dtype(np.float32).itemsize
+    if size > 64 * 1024**2 or (budget is not None and size > budget) or size > cuda.mem_get_info()[0]:
+        return None
+    try:
+        table = cuda.mem_alloc(size)
+    except cuda.MemoryError:
+        return None
+    try:
+        kernel(Us, S, Bs, hkls, rot_angles, param, table, np.int32(nr_Us),
+               block=(128, 1, 1), grid=((pairs + 127) // 128, 1))
+    except Exception:
+        table.free()
+        raise
+    return table
+
+
 def _float_array(value, name, shape=None):
     """Validate a finite float32 array.
 
@@ -468,6 +499,7 @@ class ReconstructionGPU(object):
             self._module = compiler(code)
             self._paired_kernel = self._module.get_function("forward_comp_kernel")
             self._voxel_kernel = self._module.get_function("forward_voxel_kernel")
+            self._reflection_kernel = self._module.get_function("prepare_regional_reflections")
             for name, array in arrays.items():
                 self._put(name, array, sparse=True)
         except Exception:
@@ -611,7 +643,7 @@ class ReconstructionGPU(object):
         return pos, Us, bases
 
     def _launch(self, positions, Us, Bs, parameters, voxel=False):
-        """Run one bounded synchronous kernel call.
+        """Score one paired batch or a regional request in bounded voxel batches.
 
         Args:
             positions (numpy.ndarray): Paired xyz or regional voxel records.
@@ -622,26 +654,44 @@ class ReconstructionGPU(object):
         Returns:
             numpy.ndarray: Four paired-score or ten regional-result columns.
         """
-        self._put("param", parameters)
-        dynamic = [self._put(name, np.ascontiguousarray(array, dtype=np.float32))
-                   for name, array in (("positions", positions), ("Us", Us), ("Bs", Bs))]
         output = np.empty((len(positions), 10 if voxel else 4), dtype=np.float32)
-        destination = self._buffer("output", output.nbytes)
+        if not len(positions):
+            return output
+        batch_size = min(self.batch_size, len(positions)) if voxel else len(positions)
+        d_param = self._put("param", parameters)
+        d_Us = self._put("Us", Us)
+        d_Bs = self._put("Bs", np.ascontiguousarray(Bs, dtype=np.float32))
+        d_S = self._buffers["S"][0]
+        self._buffer("positions", batch_size * positions.shape[1] * np.dtype(np.float32).itemsize)
+        destination = self._buffer("output", batch_size * output.shape[1] * output.itemsize)
         names = ("hkl", "hkls_sf", "hkls_weight", "dty_indices", "nnzs_sum",
                  "pixel_exp_y", "pixel_exp_z", "pixel_exp_int", "dty_positions",
                  "rot_angles", "rot_start_each_dty", "RotDet", "param")
-        args = [dynamic[0], dynamic[1], self._buffers["S"][0], dynamic[2]]
-        args.extend(self._buffers[name][0] for name in names)
-        args.extend((destination, np.int32(len(positions))))
+        inputs = [d_Us, d_S, d_Bs] + [self._buffers[name][0] for name in names]
+        table = None
         if voxel:
-            args.append(np.int32(len(Us)))
-            # Full warps are necessary for the existing winner reduction.
-            self._voxel_kernel(*args, block=(64, 1, 1), grid=(len(positions), 1))
-        else:
-            self._paired_kernel(*args, block=(256, 1, 1),
-                                grid=((len(positions) + 255) // 256, 1))
-        self._cuda.memcpy_dtoh(output, destination)
-        self.stats["launches"] += 1
+            remaining = self._budget - sum(item[1] for item in self._buffers.values())
+            table = _prepare_regional_reflections(
+                self._cuda, self._reflection_kernel, d_Us, d_S, d_Bs, self._buffers["hkl"][0],
+                self._buffers["rot_angles"][0], d_param, len(Us), int(parameters[2]), len(positions), remaining)
+            if table is not None:
+                self.stats["reflection_precomputes"] = self.stats.get("reflection_precomputes", 0) + 1
+        try:
+            for start in range(0, len(positions), batch_size):
+                batch = positions[start:start + batch_size]
+                d_pos = self._put("positions", np.ascontiguousarray(batch, dtype=np.float32))
+                args = [d_pos] + inputs + [destination, np.int32(len(batch))]
+                if voxel:
+                    args.extend((np.int32(len(Us)), table if table is not None else np.uintp(0)))
+                    # Full warps are necessary for the existing winner reduction.
+                    self._voxel_kernel(*args, block=(64, 1, 1), grid=(len(batch), 1))
+                else:
+                    self._paired_kernel(*args, block=(256, 1, 1), grid=((len(batch) + 255) // 256, 1))
+                self._cuda.memcpy_dtoh(output[start:start + batch_size], destination)
+                self.stats["launches"] += 1
+        finally:
+            if table is not None:
+                table.free()
         return output
 
     def score_pairs(self, positions, orientations, Bs=None):
@@ -746,11 +796,7 @@ class ReconstructionGPU(object):
         _, Us, bases = self._combinations(np.zeros((len(Us), 3)), Us, Bs)
         parameters = np.concatenate((self._base, dims,
                                      [voxel_size_um, intensity_drop_off, self._f2scan])).astype(np.float32)
-        output = np.empty((len(rows), 10), dtype=np.float32)
-        for start in range(0, len(rows), self.batch_size):
-            output[start:start + self.batch_size] = self._launch(
-                rows[start:start + self.batch_size], Us, bases, parameters, voxel=True)
-        return output
+        return self._launch(rows, Us, bases, parameters, voxel=True)
 
     def close(self):
         """Release owned GPU buffers; repeated calls are harmless."""
