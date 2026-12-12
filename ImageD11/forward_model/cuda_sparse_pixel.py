@@ -989,7 +989,7 @@ def _save_prefiltered_cache(path, sparse, settings):
             os.remove(pending)
 
 
-def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=None, ds_tol=None, y0=0, is_um_by_default=True, thres_int=None, cf_template=None, gv_tol=0.01,
+def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=None, ds_tol=None, y0=0, is_um_by_default=True, thres_int=None, cf_template=None, gv_tol=0.1,
                                      cone_beam_flag=False, cuda_peakfile='sparse_cuda.h5', max_grid_dim=2e9, f2scan=False, chunk_size=50, verbose=1,
                                      prefiltered=False, keep_derived=False, max_memory_gb=None):
     """
