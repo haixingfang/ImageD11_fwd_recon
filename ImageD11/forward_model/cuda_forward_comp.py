@@ -2070,7 +2070,7 @@ def ds_fwd_comp(dset_file, phase_str, grainmap_file = None, dsmax = None, ds_tol
 
 def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample_mask.edf', voxel_mask = None, voxel_size = None, dsmax = None, y0 = 0, is_um_by_default = True,
                  int_factor = 100.0, tol_pixel = 0.5, hkls_sf = None, ds_tol = 0.005, intensity_drop_off = 0.05, max_grid_dim = 2e9, chunk_size = 50,
-                 sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, twin_recon = False, plot_flag = True, verbose=1):
+                 sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, twin_recon = False, plot_flag = True, verbose=1, _cache=None):
     """
     compute forward completeness for calculated peaks on the detector and the corresponding completeness for a given grain map using gpu
     Args:
@@ -2104,52 +2104,66 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
     import xfab
     
     start = time.perf_counter()
-    ds = ImageD11.sinograms.dataset.load(dset_file)
-    if verbose >= 2:
-        logging.info('Loading par file:')
-        logging.info(ds.parfile)
-    pars = ImageD11.parameters.read_par_file(ds.parfile)
-    p = pars_conversion.convert_ImageD11pars2p(pars)
-    # load phases from parameter file
-    ds.phases = ds.get_phases_from_disk()
-    ucell = ds.phases.unitcells[phase_str]
-    crystal_system = get_crystal_system_from_spacegroup(ucell.spacegroup)
+    if _cache is None:
+        ds = ImageD11.sinograms.dataset.load(dset_file)
+        if verbose >= 2:
+            logging.info('Loading par file:')
+            logging.info(ds.parfile)
+        pars = ImageD11.parameters.read_par_file(ds.parfile)
+        p = pars_conversion.convert_ImageD11pars2p(pars)
+        # load phases from parameter file
+        ds.phases = ds.get_phases_from_disk()
+        ucell = ds.phases.unitcells[phase_str]
+        crystal_system = get_crystal_system_from_spacegroup(ucell.spacegroup)
 
-    # estimate ds_max
-    ttheta = np.arctan(np.sqrt((p['detysize']/2*p['pixelysize'])**2 + (p['detzsize']/2*p['pixelzsize'])**2) / p['Lsam2det']) # maximum two-theta [rad]    
-    if dsmax is None:
-        dsmax = 2*np.sin(ttheta/2)/p['wavelength']
-    if verbose >= 2:
-        logging.info("Got crystal_system of {} for {}".format(crystal_system, phase_str))
-        logging.info("Estimated maximum two-theta = {} deg, I will use dsmax = {} A^-1".format(np.degrees(ttheta), dsmax))
-        logging.info('Loading hkl from {} unitcell'.format(phase_str))
-    if voxel_size is None:
-        voxel_size = ds.ystep     # [um/pixel]
-    if not is_um_by_default:
-        voxel_size = voxel_size*1000
-    if verbose >= 2:
-        logging.info("The voxel size of the reconstruction will be {} um".format(voxel_size))
+        # estimate ds_max
+        ttheta = np.arctan(np.sqrt((p['detysize']/2*p['pixelysize'])**2 + (p['detzsize']/2*p['pixelzsize'])**2) / p['Lsam2det']) # maximum two-theta [rad]
+        if dsmax is None:
+            dsmax = 2*np.sin(ttheta/2)/p['wavelength']
+        if verbose >= 2:
+            logging.info("Got crystal_system of {} for {}".format(crystal_system, phase_str))
+            logging.info("Estimated maximum two-theta = {} deg, I will use dsmax = {} A^-1".format(np.degrees(ttheta), dsmax))
+            logging.info('Loading hkl from {} unitcell'.format(phase_str))
+        if voxel_size is None:
+            voxel_size = ds.ystep     # [um/pixel]
+        if not is_um_by_default:
+            voxel_size = voxel_size*1000
+        if verbose >= 2:
+            logging.info("The voxel size of the reconstruction will be {} um".format(voxel_size))
 
-    # get hkl and their normalized structure factor
-    if hkls_sf is None:
-        try:
-            cf = ds.get_cf_2d()
-            ds.update_colfile_pars(cf)
-            cf_strong = select_ring_peaks_by_intensity(cf, frac=0.99, dsmax=dsmax, dstol=0.005, ucell=ucell, doplot=None)
-            hkls, hkls_sf = get_SF_normalized_from_cf(cf_strong, ucell, dsmax = dsmax)
-        except Exception as e:
-            logging.error("Failed to compute hkls_sf: {}".format(e))
-            logging.info("I am going to roughly estimate the structure factor")
-            _, hkls = forward_model.get_hkls(ucell, dsmax = dsmax, verbose = verbose)
-            hkls_sf = np.array(hkls.shape[0], dtype='float')
-            for i,hkl in enumerate(hkls):
-                hkls_sf[i] = 1 / (hkl[0]**2 + hkl[1]**2 + hkl[2]**2)
-            hkls_sf = hkls_sf/max(hkls_sf)*100
+        # get hkl and their normalized structure factor
+        if hkls_sf is None:
+            try:
+                cf = ds.get_cf_2d()
+                ds.update_colfile_pars(cf)
+                cf_strong = select_ring_peaks_by_intensity(cf, frac=0.99, dsmax=dsmax, dstol=0.005, ucell=ucell, doplot=None)
+                hkls, hkls_sf = get_SF_normalized_from_cf(cf_strong, ucell, dsmax = dsmax)
+            except Exception as e:
+                logging.error("Failed to compute hkls_sf: {}".format(e))
+                logging.info("I am going to roughly estimate the structure factor")
+                _, hkls = forward_model.get_hkls(ucell, dsmax = dsmax, verbose = verbose)
+                hkls_sf = np.array(hkls.shape[0], dtype='float')
+                for i,hkl in enumerate(hkls):
+                    hkls_sf[i] = 1 / (hkl[0]**2 + hkl[1]**2 + hkl[2]**2)
+                hkls_sf = hkls_sf/max(hkls_sf)*100
+        else:
+            _, hkls = forward_model.get_hkls(ucell, dsmax=dsmax, verbose=verbose)
+
+        # get hkls_weight
+        hkls_weight = get_hkls_weight(twin_recon, crystal_system, hkls)
     else:
-        _, hkls = forward_model.get_hkls(ucell, dsmax=dsmax, verbose=verbose)
-
-    # get hkls_weight
-    hkls_weight = get_hkls_weight(twin_recon, crystal_system, hkls)
+        ds = _cache.ds
+        p = _cache.p
+        ucell = _cache.ucell
+        crystal_system = _cache.crystal_system
+        dsmax = _cache.dsmax
+        hkls = _cache.hkls
+        hkls_sf = _cache.hkls_sf
+        hkls_weight = _cache.hkls_weight
+        if voxel_size is None:
+            voxel_size = _cache.voxel_size
+        if not is_um_by_default:
+            voxel_size = voxel_size*1000
     
     # load the mask and generate the voxel list [x y z comp int_corr]
     if not os.path.isabs(sample_mask_file):
@@ -2211,7 +2225,10 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
         Rmax = ds.ystep*np.sqrt(np.sum(spatial_range**2))/2      # sample radius [mm]
 
     # generate a list of B matrices
-    B0 = xfab.tools.form_b_mat(ucell.lattice_parameters)/(2*np.pi) # remove the factor of 2*pi to be consistent
+    if _cache is None:
+        B0 = xfab.tools.form_b_mat(ucell.lattice_parameters)/(2*np.pi) # remove the factor of 2*pi to be consistent
+    else:
+        B0 = _cache.B0
     Bs = np.full((Us.shape[0], 3, 3), B0)
 
     # read sparse file and convert to cuda-compatible peaks
@@ -2222,41 +2239,50 @@ def ds_fwd_voxel(dset_file, phase_str, Us, DS = None, sample_mask_file = 'sample
                                                      f2scan=f2scan, verbose=verbose)
     
     # prepare input for cuda gpu
-    RotDet = p['RotDet']
-    S = p['S']
-    if p['wedge'] != 0:
-        # account for tilt of rotation axis around Y axis
-        print('Got non-zero wedge angle: {} deg'.format(p['wedge']))
-        w = np.radians(p['wedge'])
-        W = np.array([[np.cos(w),         0, np.sin(w)],
-               [0,           1,         0],
-               [-np.sin(w),         0,  np.cos(w)]], dtype='float') # note the difference between W and WI, ImageD11.transform.compute_g_from_k
-        S = np.dot(W, S)
-    if ds.omega.shape[0] > 1:
-        rot_angles = ds.omega[0]
-        rot_angles.sort()
-        nr_rot = ds.omega[0].shape[0]
+    if _cache is None:
+        RotDet = p['RotDet']
+        S = p['S']
+        if p['wedge'] != 0:
+            # account for tilt of rotation axis around Y axis
+            print('Got non-zero wedge angle: {} deg'.format(p['wedge']))
+            w = np.radians(p['wedge'])
+            W = np.array([[np.cos(w),         0, np.sin(w)],
+                   [0,           1,         0],
+                   [-np.sin(w),         0,  np.cos(w)]], dtype='float') # note the difference between W and WI, ImageD11.transform.compute_g_from_k
+            S = np.dot(W, S)
+        if ds.omega.shape[0] > 1:
+            rot_angles = ds.omega[0]
+            rot_angles.sort()
+            nr_rot = ds.omega[0].shape[0]
+        else:
+            # all omega angles are written to a 1D array in some cases
+            rot_angles = ds.obincens
+            rot_angles.sort()
+            nr_rot = len(ds.obincens)
+        if 'rot_start_each_dty' in sparse_cuda_dict.keys():
+            rot_start_each_dty = sparse_cuda_dict['rot_start_each_dty']
+        else:
+            rot_start_each_dty = np.repeat(rot_angles[0], sparse_cuda_dict['dtys'].shape[0])
+        if p['flip_lr_flag']:
+            flip_lr_flag = 1
+        else:
+            flip_lr_flag = 0
+        if p['flip_ud_flag']:
+            flip_ud_flag = 1
+        else:
+            flip_ud_flag = 0
     else:
-        # all omega angles are written to a 1D array in some cases
-        rot_angles = ds.obincens
-        rot_angles.sort()
-        nr_rot = len(ds.obincens)
-    if 'rot_start_each_dty' in sparse_cuda_dict.keys():
-        rot_start_each_dty = sparse_cuda_dict['rot_start_each_dty']
-    else:
-        rot_start_each_dty = np.repeat(rot_angles[0], sparse_cuda_dict['dtys'].shape[0])        
+        RotDet = _cache.RotDet
+        S = _cache.S
+        rot_angles = _cache.rot_angles
+        nr_rot = _cache.nr_rot
+        rot_start_each_dty = _cache.rot_start_each_dty
+        flip_lr_flag = _cache.flip_lr_flag
+        flip_ud_flag = _cache.flip_ud_flag
     nr_hkl = hkls.shape[0]
     nr_dty = sparse_cuda_dict['dtys'].shape[0]
     if is_um_by_default:
         y0 = y0/1000   # convert to [mm]
-    if p['flip_lr_flag']:
-        flip_lr_flag = 1
-    else:
-        flip_lr_flag = 0
-    if p['flip_ud_flag']:
-        flip_ud_flag = 1
-    else:
-        flip_ud_flag = 0
     if verbose >=2:
         logging.info('Start gpu calculation ...')
 

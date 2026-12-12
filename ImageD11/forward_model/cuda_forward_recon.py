@@ -68,6 +68,151 @@ logging.basicConfig(
     force=True
 )
 
+
+class _ReconCache(object):
+    """Immutable CPU-side context shared by one fwd_recon invocation.
+
+    Holds dataset, geometry, phase, mask and reflection quantities that are
+    identical for every seed position. Downstream scoring functions accept this
+    object via the ``_cache`` keyword and skip reloading/recomputing these
+    values. The object is write-protected so callers cannot accidentally mutate
+    the shared context. ``cuda_recon_engine`` passes ``_cache=None`` implicitly,
+    which keeps the legacy loading path unchanged.
+    """
+
+    __slots__ = ("ds", "p", "ucell", "crystal_system", "voxel_size",
+                 "sample_mask_file", "Rmax_from_mask",
+                 "dsmax", "hkls", "hkls_sf", "hkls_weight", "B0",
+                 "RotDet", "S", "rot_angles", "nr_rot",
+                 "rot_start_each_dty", "flip_lr_flag", "flip_ud_flag")
+
+    def __init__(self, **kwargs):
+        unknown = set(kwargs) - set(self.__slots__)
+        if unknown:
+            raise ValueError("Unknown _ReconCache fields: {}".format(sorted(unknown)))
+        for key, value in kwargs.items():
+            object.__setattr__(self, key, value)
+        for key in ("rot_angles", "hkls", "hkls_sf", "hkls_weight"):
+            value = getattr(self, key, None)
+            if isinstance(value, np.ndarray):
+                value.setflags(write=False)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("_ReconCache is immutable")
+
+
+def _build_recon_cache(dset_file, phase_str, sample_mask_file, voxel_size,
+                       dsmax, y0, is_um_by_default, SF_normalized,
+                       twin_recon, f2scan, ds=None, sparse_cuda_dict=None,
+                       ds_tol=0.005, chunk_size=50, cuda_peakfile='sparse_cuda.h5',
+                       prefiltered=False, verbose=1, hkls=None, hkls_sf=None):
+    """Load all phase/geometry/mask quantities once for a reconstruction run.
+
+    The body mirrors the original inline reading logic line by line so numeric
+    values stay bit-identical. ``Rmax_from_mask`` follows the mask-bounding-box
+    formula used by ``fwd_comp_for_one_position``. ``ds_fwd_voxel`` keeps its
+    own Rmax computation because that one is based on ``DS['mask']`` (dynamic),
+    not the on-disk mask file.
+    """
+    if ds is None:
+        ds = ImageD11.sinograms.dataset.load(dset_file)
+    if verbose >= 2:
+        logging.info('Loading par file:')
+        logging.info(ds.parfile)
+    pars = ImageD11.parameters.read_par_file(ds.parfile)
+    p = pars_conversion.convert_ImageD11pars2p(pars)
+    ds.phases = ds.get_phases_from_disk()
+    ucell = ds.phases.unitcells[phase_str]
+    crystal_system = cuda_forward_comp.get_crystal_system_from_spacegroup(ucell.spacegroup)
+
+    if voxel_size is None:
+        voxel_size = ds.ystep
+
+    if sample_mask_file is None:
+        sample_mask_file = os.path.join(ds.analysispath, 'sample_mask.edf')
+    elif not os.path.isabs(sample_mask_file):
+        sample_mask_file = os.path.join(ds.analysispath, sample_mask_file)
+    if verbose >= 0:
+        logging.info("Loading sample mask from {}".format(sample_mask_file))
+    mask = np.rot90(fabio.open(sample_mask_file).data)
+    mask_ind = np.argwhere(mask)
+    if is_um_by_default:
+        Rmax_from_mask = voxel_size/1000*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2
+    else:
+        Rmax_from_mask = voxel_size*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2
+
+    ttheta = np.arctan(np.sqrt((p['detysize']/2*p['pixelysize'])**2 + (p['detzsize']/2*p['pixelzsize'])**2) / p['Lsam2det'])
+    if dsmax is None:
+        dsmax = 2*np.sin(ttheta/2)/p['wavelength']
+
+    if sparse_cuda_dict is None:
+        sparse_cuda_dict = cuda_sparse_pixel.auto_load_and_filter_sparse_cuda(
+            dset_file, phase_str, dsmax=dsmax, ds_tol=ds_tol, y0=y0,
+            is_um_by_default=is_um_by_default, cuda_peakfile=cuda_peakfile,
+            chunk_size=chunk_size, f2scan=f2scan, prefiltered=prefiltered,
+            verbose=verbose)
+
+    if hkls is None or hkls_sf is None:
+        if SF_normalized is None:
+            try:
+                cf = ds.get_cf_2d()
+                ds.update_colfile_pars(cf)
+                cf_strong = select_ring_peaks_by_intensity(cf, frac=0.99, dsmax=dsmax, dstol=0.005,
+                                                           ucell=ucell, doplot=None)
+                hkls, hkls_sf = cuda_forward_comp.get_SF_normalized_from_cf(cf_strong, ucell, dsmax=dsmax)
+            except Exception as e:
+                logging.error("Failed to compute hkls_sf: {}".format(e))
+                logging.info("I am going to roughly estimate the structure factor")
+                _, hkls = forward_model.get_hkls(ucell, dsmax=dsmax, verbose=verbose)
+                hkls_sf = np.array(hkls.shape[0], dtype='float')
+                for i, hkl in enumerate(hkls):
+                    hkls_sf[i] = 1 / (hkl[0]**2 + hkl[1]**2 + hkl[2]**2)
+                hkls_sf = hkls_sf/max(hkls_sf)*100
+        else:
+            ucell.makerings(dsmax+0.1)
+            hkls, hkls_sf = cuda_forward_comp.get_SF_normalized_from_cf(
+                None, ucell=ucell, dsmax=dsmax, SF_normalized=SF_normalized, verbose=verbose)
+
+    hkls_weight = cuda_forward_comp.get_hkls_weight(twin_recon, crystal_system, hkls)
+    B0 = xfab.tools.form_b_mat(ucell.lattice_parameters)/(2*np.pi)
+
+    RotDet = p['RotDet']
+    S = p['S']
+    if p['wedge'] != 0:
+        print('Got non-zero wedge angle: {} deg'.format(p['wedge']))
+        w = np.radians(p['wedge'])
+        W = np.array([[np.cos(w), 0, np.sin(w)],
+                      [0, 1, 0],
+                      [-np.sin(w), 0, np.cos(w)]], dtype='float')
+        S = np.dot(W, S)
+
+    if ds.omega.shape[0] > 1:
+        rot_angles = np.asarray(ds.omega[0]).copy()
+        rot_angles.sort()
+        nr_rot = rot_angles.shape[0]
+    else:
+        rot_angles = np.asarray(ds.obincens).copy()
+        rot_angles.sort()
+        nr_rot = len(rot_angles)
+
+    if 'rot_start_each_dty' in sparse_cuda_dict.keys():
+        rot_start_each_dty = np.asarray(sparse_cuda_dict['rot_start_each_dty'])
+    else:
+        rot_start_each_dty = np.repeat(rot_angles[0], sparse_cuda_dict['dtys'].shape[0])
+
+    flip_lr_flag = 1 if p['flip_lr_flag'] else 0
+    flip_ud_flag = 1 if p['flip_ud_flag'] else 0
+
+    return _ReconCache(
+        ds=ds, p=p, ucell=ucell, crystal_system=crystal_system,
+        voxel_size=voxel_size, sample_mask_file=sample_mask_file,
+        Rmax_from_mask=Rmax_from_mask,
+        dsmax=dsmax, hkls=hkls, hkls_sf=hkls_sf, hkls_weight=hkls_weight,
+        B0=B0, RotDet=RotDet, S=S, rot_angles=rot_angles, nr_rot=nr_rot,
+        rot_start_each_dty=rot_start_each_dty,
+        flip_lr_flag=flip_lr_flag, flip_ud_flag=flip_ud_flag)
+
+
 # CUDA kernel code to do reconstruction for scanning 3DXRD
 # It requires:
 #            - a sample mask, the reconstructed grain map will have the same dimension as the mask
@@ -1873,7 +2018,8 @@ def test_position_dependence(ucell, pars, U_test, positions=None, B_test=None, h
 
 def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsmax = None, pos0 = [0.0, 0.0, 0.0], y0 = 0, is_um_by_default = True,
                               int_factor = 100.0, tol_pixel = 0.5, hkls_sf = None, ds_tol = 0.005, OR = None, max_grid_dim = 2e9, chunk_size = 50,
-                              sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, prefiltered = False, twin_recon = False, plot_flag = True, verbose=1):
+                              sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, prefiltered = False, twin_recon = False, plot_flag = True, verbose=1,
+                              _cache=None):
     """
     compute completeness for a given list of orientations for 1 sample position p0 using gpu
     calls cuda code in cuda_forward_comp.py
@@ -1904,68 +2050,89 @@ def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsm
         pos_list_sorted (numpy array): N*3 array, should be the same across N dimension
     """
     start = time.perf_counter()
-    ds = ImageD11.sinograms.dataset.load(dset_file)
-    if verbose >= 1:
-        logging.info('Loading par file:')
-        logging.info(ds.parfile)
-    pars = ImageD11.parameters.read_par_file(ds.parfile)
-    p = pars_conversion.convert_ImageD11pars2p(pars)
-    # load phases from parameter file
-    ds.phases = ds.get_phases_from_disk()
-    ds.phases.unitcells
-    ucell = ds.phases.unitcells[phase_str]
-    crystal_system = cuda_forward_comp.get_crystal_system_from_spacegroup(ucell.spacegroup)
+    if _cache is None:
+        ds = ImageD11.sinograms.dataset.load(dset_file)
+        if verbose >= 1:
+            logging.info('Loading par file:')
+            logging.info(ds.parfile)
+        pars = ImageD11.parameters.read_par_file(ds.parfile)
+        p = pars_conversion.convert_ImageD11pars2p(pars)
+        # load phases from parameter file
+        ds.phases = ds.get_phases_from_disk()
+        ds.phases.unitcells
+        ucell = ds.phases.unitcells[phase_str]
+        crystal_system = cuda_forward_comp.get_crystal_system_from_spacegroup(ucell.spacegroup)
 
-    # estimate ds_max
-    ttheta = np.arctan(np.sqrt((p['detysize']/2*p['pixelysize'])**2 + (p['detzsize']/2*p['pixelzsize'])**2) / p['Lsam2det']) # maximum two-theta [rad]    
-    if dsmax is None:
-        dsmax = 2*np.sin(ttheta/2)/p['wavelength']
-    if verbose >= 1:
-        logging.info("Got crystal_system of {} for {}".format(crystal_system, phase_str))
-        logging.info("Estimated maximum two-theta = {} deg, I will use dsmax = {} A^-1".format(np.degrees(ttheta), dsmax))
-        logging.info('Loading hkl from {} unitcell'.format(phase_str))
-    
-    if hkls_sf is None:
-        try:
-            cf = ds.get_cf_2d()
-            ds.update_colfile_pars(cf)
-            cf_strong = select_ring_peaks_by_intensity(cf, frac=0.99, dsmax=dsmax, dstol=0.005, ucell=ucell, doplot=None)
-            hkls, hkls_sf = cuda_forward_comp.get_SF_normalized_from_cf(cf_strong, ucell, dsmax = dsmax)
-        except Exception as e:
-            logging.error("Failed to compute hkls_sf: {}".format(e))
-            logging.info("I am going to roughly estimate the structure factor")
-            _, hkls = forward_model.get_hkls(ucell, dsmax = dsmax, verbose = verbose)
-            hkls_sf = np.array(hkls.shape[0], dtype='float')
-            for i,hkl in enumerate(hkls):
-                hkls_sf[i] = 1 / (hkl[0]**2 + hkl[1]**2 + hkl[2]**2)
-            hkls_sf = hkls_sf/max(hkls_sf)*100
-    else:
-        _, hkls = forward_model.get_hkls(ucell, dsmax=dsmax, verbose=verbose)
-    
-    # get hkls_weight
-    hkls_weight = cuda_forward_comp.get_hkls_weight(twin_recon, crystal_system, hkls)
-    
-    # load the mask
-    if sample_mask_file is None:
-        sample_mask_file = os.path.join(ds.analysispath, 'sample_mask.edf') # make sure it is an absolute path
-    elif not os.path.isabs(sample_mask_file):
-        sample_mask_file = os.path.join(ds.analysispath, sample_mask_file) # make sure it is an absolute path
-    if verbose >= 1:
-        logging.info("Loading sample mask from {}".format(sample_mask_file))
-    # read sample mask and estimate the sample maximum radius
-    mask = fabio.open(sample_mask_file).data
-    mask = np.rot90(mask) # needs 90 deg rotation to match reconstructed map
-    mask_ind = np.argwhere(mask==True)
-    if is_um_by_default:
-        Rmax = ds.ystep/1000*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2 # sample radius [mm]
-    else:
-        Rmax = ds.ystep*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2 # sample radius [mm]
+        # estimate ds_max
+        ttheta = np.arctan(np.sqrt((p['detysize']/2*p['pixelysize'])**2 + (p['detzsize']/2*p['pixelzsize'])**2) / p['Lsam2det']) # maximum two-theta [rad]
+        if dsmax is None:
+            dsmax = 2*np.sin(ttheta/2)/p['wavelength']
+        if verbose >= 1:
+            logging.info("Got crystal_system of {} for {}".format(crystal_system, phase_str))
+            logging.info("Estimated maximum two-theta = {} deg, I will use dsmax = {} A^-1".format(np.degrees(ttheta), dsmax))
+            logging.info('Loading hkl from {} unitcell'.format(phase_str))
 
-    # generate a list of U, B and pos matrices
-    B0 = xfab.tools.form_b_mat(ucell.lattice_parameters)/(2*np.pi) # remove the factor of 2*pi to be consistent
+        if hkls_sf is None:
+            try:
+                cf = ds.get_cf_2d()
+                ds.update_colfile_pars(cf)
+                cf_strong = select_ring_peaks_by_intensity(cf, frac=0.99, dsmax=dsmax, dstol=0.005, ucell=ucell, doplot=None)
+                hkls, hkls_sf = cuda_forward_comp.get_SF_normalized_from_cf(cf_strong, ucell, dsmax = dsmax)
+            except Exception as e:
+                logging.error("Failed to compute hkls_sf: {}".format(e))
+                logging.info("I am going to roughly estimate the structure factor")
+                _, hkls = forward_model.get_hkls(ucell, dsmax = dsmax, verbose = verbose)
+                hkls_sf = np.array(hkls.shape[0], dtype='float')
+                for i,hkl in enumerate(hkls):
+                    hkls_sf[i] = 1 / (hkl[0]**2 + hkl[1]**2 + hkl[2]**2)
+                hkls_sf = hkls_sf/max(hkls_sf)*100
+        else:
+            _, hkls = forward_model.get_hkls(ucell, dsmax=dsmax, verbose=verbose)
+
+        # get hkls_weight
+        hkls_weight = cuda_forward_comp.get_hkls_weight(twin_recon, crystal_system, hkls)
+
+        # load the mask
+        if sample_mask_file is None:
+            sample_mask_file = os.path.join(ds.analysispath, 'sample_mask.edf') # make sure it is an absolute path
+        elif not os.path.isabs(sample_mask_file):
+            sample_mask_file = os.path.join(ds.analysispath, sample_mask_file) # make sure it is an absolute path
+        if verbose >= 1:
+            logging.info("Loading sample mask from {}".format(sample_mask_file))
+        # read sample mask and estimate the sample maximum radius
+        mask = fabio.open(sample_mask_file).data
+        mask = np.rot90(mask) # needs 90 deg rotation to match reconstructed map
+        mask_ind = np.argwhere(mask==True)
+        if is_um_by_default:
+            Rmax = ds.ystep/1000*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2 # sample radius [mm]
+        else:
+            Rmax = ds.ystep*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2 # sample radius [mm]
+
+        # generate a list of U, B and pos matrices
+        B0 = xfab.tools.form_b_mat(ucell.lattice_parameters)/(2*np.pi) # remove the factor of 2*pi to be consistent
+    else:
+        ds = _cache.ds
+        p = _cache.p
+        ucell = _cache.ucell
+        crystal_system = _cache.crystal_system
+        dsmax = _cache.dsmax
+        hkls = _cache.hkls
+        hkls_sf = _cache.hkls_sf
+        hkls_weight = _cache.hkls_weight
+        sample_mask_file = _cache.sample_mask_file
+        Rmax = _cache.Rmax_from_mask
+        B0 = _cache.B0
+        RotDet = _cache.RotDet
+        S = _cache.S
+        rot_angles = _cache.rot_angles
+        nr_rot = _cache.nr_rot
+        rot_start_each_dty = _cache.rot_start_each_dty
+        flip_lr_flag = _cache.flip_lr_flag
+        flip_ud_flag = _cache.flip_ud_flag
+
     if OR is None:
         OR = ori_discretize_mtex(ucell.spacegroup, plot_flag=False, verbose=verbose)
-    
+
     B_list = np.full((OR['len'], 3, 3), B0)
     pos_list = np.full((OR['len'],3), np.array(pos0, dtype='float')) # follows xyz [mm]
     # Reshape to (n_voxels, 9)
@@ -1980,41 +2147,42 @@ def fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = None, dsm
                                                      f2scan=f2scan, prefiltered=prefiltered, verbose=verbose)
     
     # prepare input for cuda gpu
-    RotDet = p['RotDet']
-    S = p['S']
-    if p['wedge'] != 0:
-        # account for tilt of rotation axis around Y axis
-        print('Got non-zero wedge angle: {} deg'.format(p['wedge']))
-        w = np.radians(p['wedge'])
-        W = np.array([[np.cos(w),         0, np.sin(w)],
-               [0,           1,         0],
-               [-np.sin(w),         0,  np.cos(w)]], dtype='float') # note the difference between W and WI, ImageD11.transform.compute_g_from_k
-        S = np.dot(W, S)
-    if ds.omega.shape[0] > 1:
-        rot_angles = ds.omega[0]
-        rot_angles.sort()
-        nr_rot = ds.omega[0].shape[0]
-    else:
-        # all omega angles are written to a 1D array in some cases
-        rot_angles = ds.obincens
-        rot_angles.sort()
-        nr_rot = len(ds.obincens)
-    if 'rot_start_each_dty' in sparse_cuda_dict.keys():
-        rot_start_each_dty = sparse_cuda_dict['rot_start_each_dty']
-    else:
-        rot_start_each_dty = np.repeat(rot_angles[0], sparse_cuda_dict['dtys'].shape[0])
+    if _cache is None:
+        RotDet = p['RotDet']
+        S = p['S']
+        if p['wedge'] != 0:
+            # account for tilt of rotation axis around Y axis
+            print('Got non-zero wedge angle: {} deg'.format(p['wedge']))
+            w = np.radians(p['wedge'])
+            W = np.array([[np.cos(w),         0, np.sin(w)],
+                   [0,           1,         0],
+                   [-np.sin(w),         0,  np.cos(w)]], dtype='float') # note the difference between W and WI, ImageD11.transform.compute_g_from_k
+            S = np.dot(W, S)
+        if ds.omega.shape[0] > 1:
+            rot_angles = ds.omega[0]
+            rot_angles.sort()
+            nr_rot = ds.omega[0].shape[0]
+        else:
+            # all omega angles are written to a 1D array in some cases
+            rot_angles = ds.obincens
+            rot_angles.sort()
+            nr_rot = len(ds.obincens)
+        if 'rot_start_each_dty' in sparse_cuda_dict.keys():
+            rot_start_each_dty = sparse_cuda_dict['rot_start_each_dty']
+        else:
+            rot_start_each_dty = np.repeat(rot_angles[0], sparse_cuda_dict['dtys'].shape[0])
+        if p['flip_lr_flag']:
+            flip_lr_flag = 1
+        else:
+            flip_lr_flag = 0
+        if p['flip_ud_flag']:
+            flip_ud_flag = 1
+        else:
+            flip_ud_flag = 0
     nr_hkl = hkls.shape[0]
     nr_dty = sparse_cuda_dict['dtys'].shape[0]
     if is_um_by_default:
         y0 = y0/1000 # convert to [mm]
-    if p['flip_lr_flag']:
-        flip_lr_flag = 1
-    else:
-        flip_lr_flag = 0
-    if p['flip_ud_flag']:
-        flip_ud_flag = 1
-    else:
-        flip_ud_flag = 0
     if verbose >=2:
         logging.info('Start gpu calculation ...')
 
@@ -2947,7 +3115,16 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
         OR = ori_discretize_mtex(ucell.spacegroup, plot_flag=False, verbose=verbose)
     if verbose >= 0:
         logging.info("Number of global discretized orientations is {} for space group no. {}, crystal system of {}".format(OR['len'], ucell.spacegroup, crystal_system))
-    
+
+    # Loaded once; per-seed calls reuse these values.
+    _cache = _build_recon_cache(
+        dset_file, phase_str, sample_mask_file, voxel_size, dsmax, y0,
+        is_um_by_default, SF_normalized, twin_recon, f2scan,
+        ds=ds, sparse_cuda_dict=sparse_cuda_dict, ds_tol=ds_tol,
+        chunk_size=chunk_size, cuda_peakfile=cuda_peakfile,
+        prefiltered=prefiltered, verbose=verbose,
+        hkls=hkls, hkls_sf=hkls_sf)
+
     # iterative reconstruction by decreasing the dmin to generate seeding points
     run_times = []
     for i, dmin in enumerate(dmins):
@@ -2992,7 +3169,8 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
             fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR, pos0 = pos0,
                                                                            hkls_sf = hkls_sf, y0=y0, is_um_by_default=is_um_by_default,
                                                                            int_factor=int_factor, tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
-                                                                           sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose)
+                                                                           sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose,
+                                                                           _cache=_cache)
             if verbose >= 2 and plot_flag:
                 plt.figure()
                 plt.hist(fwd_comp[:,2])
@@ -3008,7 +3186,8 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
             fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR_all, pos0 = pos0,
                                                                            hkls_sf = hkls_sf, y0=y0, is_um_by_default=is_um_by_default,
                                                                            int_factor=int_factor, tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
-                                                                           sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose)
+                                                                           sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose,
+                                                                           _cache=_cache)
             if verbose >= 2 and plot_flag:
                 plt.figure()
                 plt.hist(fwd_comp[:,2])
@@ -3033,7 +3212,8 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                 fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR_all, pos0 = pos0,
                                                                                hkls_sf = hkls_sf, y0=y0, is_um_by_default=is_um_by_default,
                                                                                int_factor=int_factor, tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
-                                                                               sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose)
+                                                                               sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose,
+                                                                               _cache=_cache)
                 ind = np.where(fwd_comp[:,2]>minComp)[0]
                 if len(ind) > 0:
                     U_candidates = U_list[ind,:,:]
@@ -3054,7 +3234,8 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                 fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR_all_candidates,
                                                                                pos0 = pos0, is_um_by_default = is_um_by_default, hkls_sf = hkls_sf,
                                                                                y0=y0, int_factor=int_factor, tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
-                                                                               sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose)
+                                                                               sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose,
+                                                                               _cache=_cache)
                 if plot_flag:
                     plt.figure()
                     plt.hist(fwd_comp[:,2])
@@ -3085,7 +3266,8 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                     voxel_mask = None
                 DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, sparse_cuda_dict=sparse_cuda_dict,
                                                                hkls_sf = hkls_sf, y0 = y0, is_um_by_default = is_um_by_default, sample_mask_file = sample_mask_file,
-                                                               voxel_mask = voxel_mask, intensity_drop_off=intensity_drop_off, twin_recon=twin_recon, verbose=verbose)
+                                                               voxel_mask = voxel_mask, intensity_drop_off=intensity_drop_off, twin_recon=twin_recon, verbose=verbose,
+                                                               _cache=_cache)
             end_j = time.perf_counter()
             if verbose >= 0:
                 ind_mask = np.where(DS['mask'])
