@@ -39,6 +39,7 @@ from ImageD11.forward_model import pars_conversion
 from ImageD11.forward_model import forward_model
 from ImageD11.forward_model import io
 from ImageD11.forward_model import grainmaps
+from ImageD11.forward_model.cuda_recon_engine import _prepare_regional_reflections
 
 try:
     from ImageD11.forward_model.cuda_forward_calc import get_crystal_system_from_spacegroup
@@ -268,6 +269,96 @@ struct DetectorPixelSearch {
 };
 
 /* The computational routine */
+// Field-major storage within each reflection/omega pair keeps adjacent orientations coalesced.
+#define REGIONAL_REFLECTION_FIELDS 8
+
+struct ReflectionTerms {
+    float rot, sin_omega, cos_omega, tan_2theta, gy, gz, g_norm, lp;
+};
+
+__device__ __forceinline__ bool reflection_omega(float const *U, float const *S, float const *B,
+    float const *h, float Klen, float *Gw, float *theta, float *solutions)
+{
+    float tmp[3], tmp1[3];
+    tmp[0] = B[0]*h[0] + B[1]*h[1] + B[2]*h[2];
+    tmp[1] = B[3]*h[0] + B[4]*h[1] + B[5]*h[2];
+    tmp[2] = B[6]*h[0] + B[7]*h[1] + B[8]*h[2];
+    tmp1[0] = U[0]*tmp[0] + U[1]*tmp[1] + U[2]*tmp[2];
+    tmp1[1] = U[3]*tmp[0] + U[4]*tmp[1] + U[5]*tmp[2];
+    tmp1[2] = U[6]*tmp[0] + U[7]*tmp[1] + U[8]*tmp[2];
+    Gw[0] = S[0]*tmp1[0] + S[1]*tmp1[1] + S[2]*tmp1[2];
+    Gw[1] = S[3]*tmp1[0] + S[4]*tmp1[1] + S[5]*tmp1[2];
+    Gw[2] = S[6]*tmp1[0] + S[7]*tmp1[1] + S[8]*tmp1[2];
+
+    float Glen = sqrt(Gw[0]*Gw[0] + Gw[1]*Gw[1] + Gw[2]*Gw[2]);
+    if (Glen/(2*Klen) >= 1.0f || Glen/(2*Klen) <= -1.0f) return false;
+    *theta = asin(Glen/(2*Klen));
+    find_omega_solution(Gw, Glen, *theta, solutions);
+    return true;
+}
+
+__device__ __forceinline__ ReflectionTerms reflection_terms(float const *Gw, float theta, float omega, float rot_start)
+{
+    ReflectionTerms terms = {NAN};
+    if (isnan(omega)) return terms;
+    if (rot_start < 0 && omega > (2*PI + rot_start*PI/180)) omega -= 2*PI;
+    terms.rot = omega*180/PI;
+    terms.sin_omega = sin(omega);
+    terms.cos_omega = cos(omega);
+    terms.tan_2theta = tan(2*theta);
+    terms.gy = terms.sin_omega*Gw[0] + terms.cos_omega*Gw[1] + 0.0f*Gw[2];
+    terms.gz = 0.0f*Gw[0] + 0.0f*Gw[1] + Gw[2];
+    terms.g_norm = sqrt(terms.gy*terms.gy + terms.gz*terms.gz);
+    if (terms.g_norm < 1e-10f) {
+        terms.rot = NAN;
+        return terms;
+    }
+    float cos_eta = terms.gz / terms.g_norm;
+    if (cos_eta > 1.0f) cos_eta = 1.0f;
+    if (cos_eta < -1.0f) cos_eta = -1.0f;
+    float eta_rad = acos(cos_eta);
+    if (terms.gy > 0) eta_rad = 2*PI - eta_rad;
+    if (eta_rad > PI) eta_rad -= 2*PI;
+    float rho_rad = eta_rad + PI/2.0f;
+    float Lorentz = 1 / sin(2*theta);
+    float Polarization = (1 + cos(2*theta)*cos(2*theta) - 0.95f*cos(2*rho_rad)*sin(2*theta)*sin(2*theta)) / 2;
+    terms.lp = Lorentz * Polarization;
+    return terms;
+}
+
+__global__ void prepare_regional_reflections(float const *Us, float const *S, float const *Bs,
+                                             float const *hkl, float const *rot_angles, float const *param,
+                                             float *table, int nr_Us)
+{
+    const size_t index = (size_t)blockIdx.x*blockDim.x + threadIdx.x;
+    if (index >= (size_t)(int)param[2]*nr_Us) return;
+    const int j = index / nr_Us;
+    const int u = index % nr_Us;
+    float Gw[3], theta, solutions[2];
+    bool valid = reflection_omega(Us + (size_t)u*9, S, Bs + (size_t)u*9, hkl + j*3,
+                                  param[0]/12.3984f, Gw, &theta, solutions);
+    for (int i = 0; i < 2; i++) {
+        float *out = table + ((size_t)j*2 + i)*REGIONAL_REFLECTION_FIELDS*nr_Us + u;
+        if (!valid) {
+            out[0] = NAN;
+            continue;
+        }
+        const ReflectionTerms terms = reflection_terms(Gw, theta, solutions[i], rot_angles[0]);
+        out[0] = terms.rot;
+        if (isnan(terms.rot)) continue;
+        out[(size_t)1*nr_Us] = terms.sin_omega;
+        out[(size_t)2*nr_Us] = terms.cos_omega;
+        out[(size_t)3*nr_Us] = terms.tan_2theta;
+        out[(size_t)4*nr_Us] = terms.gy;
+        out[(size_t)5*nr_Us] = terms.gz;
+        out[(size_t)6*nr_Us] = terms.g_norm;
+        out[(size_t)7*nr_Us] = terms.lp;
+    }
+}
+
+// PyCUDA wraps the source in extern "C"; the device template needs C++ linkage.
+extern "C++" {
+template <bool Regional>
 __device__ void ForwardComp(float const *pos, float const *U, float const *S, float const *B,
                           float const *hkl, float const *hkls_sf, float const *hkls_weight, long long const *dty_indices, long long const *nnzs_sum,
                           unsigned short const *pixel_exp_y, unsigned short const *pixel_exp_z, unsigned short const *pixel_exp_int,
@@ -278,16 +369,13 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                           int const detysize, int const detzsize, float const BeamStopY0,
                           float const BeamStopY1, float const BeamStopZ0, float const BeamStopZ1,
                           int const flip_lr_flag, int const flip_ud_flag, float const int_factor, float const Rmax, float tol_pixel,
-                          int f2scan, const float *chunk, float *Out)
+                          int f2scan, const float *chunk, const float *reflections, size_t reflection_stride, float *Out)
 {
     // temp parameters during computation
-    float omega, Glen;
-    float Omega_sol[2];
     float pos1_temp;
     float Omega[9]= {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-    float tmp[3],tmp1[3],Gw[3], Gt[3];
-    float theta, rot;
-    float diffvec, konst, dety22, detz22, t;
+    float tmp[3], rot;
+    float diffvec, dety22, detz22, t;
     float SamposW[3], center[3];
     float K_out_unit[3], dg[3];
     float dety, detz;
@@ -318,9 +406,7 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
     // int proj_ind;
     
     // needed for computing intensity
-    float polarization = 0.95f;
-    float eta_rad, rho_rad, Lorentz, Polarization, int_pred;
-    float g_norm, cos_eta;
+    float int_pred;
     float int_sum[3] = {0.0, 0.0, 0.0};            // they are int_exp_pred_sum, int_exp_squared_sum, int_pred_squared_sum, respectively
     float int_penalty_sum[3] = {0.0, 0.0, 0.0};    // intensity penalty term: sum of min <int_exp, int_pred>, sum of int_exp, sum of int_pred, respectively
     float int_poisson = 0.0;
@@ -340,43 +426,32 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
         Out[k] = 0.0f;
     }
     // printf("dty_step, dty_positions0 = [%f %f]", dty_step, dty_positions[0]);
+    const bool cached = Regional && reflections != NULL;
     for (int j = 0; j < nr_hkl; j++){
-        // matrix multiplication S*U*B*hkl
-        // matrices are stored like this:
-        // m(0) m(1) m(2)
-        // M = m(3) m(4) m(5)
-        // m(6) m(7) m(8)
-        tmp[0]=B[0]*hkl[0+j*3] + B[1]*hkl[1+j*3] + B[2]*hkl[2+j*3];
-        tmp[1]=B[3]*hkl[0+j*3] + B[4]*hkl[1+j*3] + B[5]*hkl[2+j*3];
-        tmp[2]=B[6]*hkl[0+j*3] + B[7]*hkl[1+j*3] + B[8]*hkl[2+j*3];
-        tmp1[0]=U[0]*tmp[0] + U[1]* tmp[1] + U[2]* tmp[2];
-        tmp1[1]=U[3]*tmp[0] + U[4]* tmp[1] + U[5]* tmp[2];
-        tmp1[2]=U[6]*tmp[0] + U[7]* tmp[1] + U[8]* tmp[2];
-        Gw[0]=S[0]*tmp1[0] + S[1]* tmp1[1] + S[2]* tmp1[2];
-        Gw[1]=S[3]*tmp1[0] + S[4]* tmp1[1] + S[5]* tmp1[2];
-        Gw[2]=S[6]*tmp1[0] + S[7]* tmp1[1] + S[8]* tmp1[2];
-
-        Glen = sqrt(Gw[0]*Gw[0] + Gw[1]*Gw[1] + Gw[2]*Gw[2]);
-        
-        if (Glen/(2*Klen) >= 1.0f || Glen/(2*Klen) <= -1.0f) continue;
-        theta = asin(Glen/(2*Klen));
-        
-        // find Omega
-        find_omega_solution(Gw, Glen, theta, Omega_sol);
+        float Gw[3], theta, solutions[2];
+        if (!cached && !reflection_omega(U, S, B, hkl + j*3, Klen, Gw, &theta, solutions)) continue;
         for (int i = 0; i < 2; i++){
-            if (!isnan(Omega_sol[i])){
-                // bring the omega solution from [0, 2*pi] to [rot_start, 2*pi+rot_start]
-                if (rot_angles[0] < 0 && Omega_sol[i]>(2*PI + rot_angles[0]*PI/180)) {
-                    omega = Omega_sol[i] - 2*PI; // [rad]
-                }
-                else {
-                    omega = Omega_sol[i]; // [rad]
-                }
-                rot = omega*180/PI;   // rotation angle [deg]
-                Omega[0] = cos(omega);
-                Omega[1] = -sin(omega);
-                Omega[3] = sin(omega);
-                Omega[4] = cos(omega);
+            ReflectionTerms terms;
+            if (cached) {
+                const float *in = reflections + ((size_t)j*2 + i)*REGIONAL_REFLECTION_FIELDS*reflection_stride;
+                terms.rot = in[0];
+                if (isnan(terms.rot)) continue;
+                terms.sin_omega = in[reflection_stride];
+                terms.cos_omega = in[2*reflection_stride];
+                terms.tan_2theta = in[3*reflection_stride];
+                terms.gy = in[4*reflection_stride];
+                terms.gz = in[5*reflection_stride];
+                terms.g_norm = in[6*reflection_stride];
+                terms.lp = in[7*reflection_stride];
+            } else {
+                terms = reflection_terms(Gw, theta, solutions[i], rot_angles[0]);
+            }
+            if (!isnan(terms.rot)) {
+                rot = terms.rot;
+                Omega[0] = terms.cos_omega;
+                Omega[1] = -terms.sin_omega;
+                Omega[3] = terms.sin_omega;
+                Omega[4] = terms.cos_omega;
                 // find dty values where the voxel is in the beam, see ImageD11.sinograms.geometry.dty_values_grain_in_beam_sincos
                 dty = y0 - pos[0] * Omega[3] - pos[1] * Omega[4];    // pos is the position in sample coordinate system
                 // pos1_temp = pos[1] + dty - dty_middle/1000;          // pos is updated to be the sample position where the voxel is translated to be in the beam system
@@ -391,22 +466,13 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                 SamposW[1]+=(dty - y0);
                 pos1_temp = SamposW[1];
                 
-                Gt[0]=Omega[0]*Gw[0] + Omega[1]* Gw[1] + Omega[2]* Gw[2];
-                Gt[1]=Omega[3]*Gw[0] + Omega[4]* Gw[1] + Omega[5]* Gw[2];
-                Gt[2]=Omega[6]*Gw[0] + Omega[7]* Gw[1] + Omega[8]* Gw[2];
-
                 center[0] = Lsam2det-SamposW[0];
                 center[1] = SamposW[1];
                 center[2] = SamposW[2];
 
-                diffvec = (Lsam2det-SamposW[0])*tan(2*theta); // [mm]
-                konst=sqrt(Gt[1]*Gt[1]+Gt[2]*Gt[2]);
-
-                // Check for division by zero
-                if (konst < 1e-10f) continue;
-                
-                dety22 = (center[1]+ (diffvec*Gt[1]/konst)); // dety [mm]
-                detz22 = (center[2]+ (diffvec*Gt[2]/konst)); // detz [mm]
+                diffvec = (Lsam2det-SamposW[0])*terms.tan_2theta; // [mm]
+                dety22 = center[1] + diffvec*terms.gy/terms.g_norm; // [mm]
+                detz22 = center[2] + diffvec*terms.gz/terms.g_norm; // [mm]
 
                 // Calculate denominator with safety check
                 denom1 = sqrt((Lsam2det-SamposW[0])*(Lsam2det-SamposW[0]) +
@@ -441,32 +507,13 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                 pixel_det[0] = round(dety);
                 pixel_det[1] = round(detz);
 
-                // printf("dty, rot = [%f %f], pixel_det = [%d %d]", dty, rot, pixel_det[0], pixel_det[1]);
-                // Calculate eta_rad with safety check
-                g_norm = sqrt(Gt[1]*Gt[1] + Gt[2]*Gt[2]);
-                if (g_norm < 1e-10f) continue;
-                cos_eta = Gt[2] / g_norm;
-                // Clamp to valid range for acos
-                if (cos_eta > 1.0f) cos_eta = 1.0f;
-                if (cos_eta < -1.0f) cos_eta = -1.0f;
-                
-                eta_rad = acos(cos_eta);
-                if (Gt[1] > 0) {
-                    eta_rad = 2 * PI - eta_rad;
-                }
-                if (eta_rad > PI) {
-                    eta_rad -= 2*PI; // bring the eta_rad range from [0, 2*PI] to the range of [-PI, PI]
-                }
-                rho_rad = eta_rad + PI / 2.0f;
-                Lorentz = 1 / sin(2*theta);
-                Polarization = (1 + cos(2*theta)*cos(2*theta) - polarization * cos(2 * rho_rad) * sin(2*theta)*sin(2*theta)) / 2;
                 pos_lab[0] = pos[0];
                 pos_lab[1] = pos1_temp;
                 pos_lab[2] = pos[2];
                 beam_attenuation(pos_lab, Lsam2det, dety22, detz22, Rmax, rou, mass_abs, &trans_factor);
                 
                 // structure factor is estimated from experimental peak intensities or input from pre-calculation
-                int_pred = Lorentz * Polarization * trans_factor * hkls_sf[j] * int_factor; // int_pred [a.u.]
+                int_pred = terms.lp * trans_factor * hkls_sf[j] * int_factor; // int_pred [a.u.]
                 
                 // hit onto the detector
                 float int_exp = 0;
@@ -702,7 +749,7 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
                       int_penalty_sum[2] += int_pred;
                 } // end for expected pixels on the detector
             l2norm += (int_pred - int_exp) * (int_pred - int_exp);
-            } // end if for valid or not of an omega solution
+            } // end valid omega solution
         } // end loop for all omega solutions
     } // end loop for all the hkl families
     
@@ -730,6 +777,7 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
         Out[3] = 0.0;
 #endif
 }
+} // extern "C++"
 
 /*
 * Device code 1: each position has its unique U matrix and B matrix
@@ -803,11 +851,11 @@ __device__ void ForwardComp(float const *pos, float const *U, float const *S, fl
             float* position_output = &Output[output_offset];
 
             // Call ForwardComp with pre-allocated output section
-            ForwardComp(pos, U, S, B, hkl, hkls_sf, hkls_weight, dty_indices, nnzs_sum, pixel_exp_y, pixel_exp_z, pixel_exp_int,
+            ForwardComp<false>(pos, U, S, B, hkl, hkls_sf, hkls_weight, dty_indices, nnzs_sum, pixel_exp_y, pixel_exp_z, pixel_exp_int,
                         dty_positions, rot_angles, rot_start_each_dty, RotDet, nr_hkl, nr_rot, nr_dty, y0, Lsam2det,
                         dety00, detz00, dety0, detz0, Klen, pixelysize, pixelzsize, detysize, detzsize,
                         BeamStopY0, BeamStopY1, BeamStopZ0, BeamStopZ1, flip_lr_flag, flip_ud_flag, int_factor,
-                        Rmax, tol_pixel, f2scan, IMAGED11_DTY_CHUNK ? param + 24 : NULL, position_output);
+                        Rmax, tol_pixel, f2scan, IMAGED11_DTY_CHUNK ? param + 24 : NULL, NULL, 0, position_output);
         } // end loop for all the UB associated with all the positions
 }
 
@@ -858,7 +906,8 @@ __global__ void forward_voxel_kernel(
     const float* __restrict__ param,
     float* __restrict__ Output,
     int nr_voxel,
-    int nr_Us)
+    int nr_Us,
+    const float* __restrict__ reflection_table)
 {
     int voxel_id = blockIdx.x;
     int tid = threadIdx.x;
@@ -898,10 +947,12 @@ __global__ void forward_voxel_kernel(
     {
         float U[9], B[9];
 
-        #pragma unroll
-        for (int j = 0; j < 9; j++) {
-            U[j] = Us[u*9 + j];
-            B[j] = Bs[u*9 + j];
+        if (!reflection_table) {
+            #pragma unroll
+            for (int j = 0; j < 9; j++) {
+                U[j] = Us[u*9 + j];
+                B[j] = Bs[u*9 + j];
+            }
         }
 
 #if IMAGED11_DTY_CHUNK
@@ -910,7 +961,7 @@ __global__ void forward_voxel_kernel(
         float Out[4];
 #endif
 
-        ForwardComp(
+        ForwardComp<true>(
             pos, U, S, B, hkl, hkls_sf, hkls_weight,
             dty_indices, nnzs_sum,
             pixel_exp_y, pixel_exp_z, pixel_exp_int,
@@ -924,7 +975,8 @@ __global__ void forward_voxel_kernel(
             param[12], param[13], param[14], param[15],
             (int)param[19], (int)param[20],
             param[17], param[18], param[22], param[28],
-            IMAGED11_DTY_CHUNK ? param + 29 : NULL, Out);
+            IMAGED11_DTY_CHUNK ? param + 29 : NULL,
+            reflection_table ? reflection_table + u : NULL, nr_Us, Out);
 
 #if !IMAGED11_DTY_CHUNK
         if (Out[2] > best_comp) {
@@ -1081,6 +1133,7 @@ class ForwardComp:
             self.mod = SourceModule(source)
             self.kernel = self.mod.get_function("forward_comp_kernel")
             self.kernel_voxel = self.mod.get_function("forward_voxel_kernel")
+            self.kernel_reflections = self.mod.get_function("prepare_regional_reflections")
         except Exception as e:
             print("CUDA compilation error: {}".format(e))
             self.kernel = None
@@ -1140,6 +1193,7 @@ class ForwardComp:
             module = SourceModule(source)
             kernel = module.get_function("forward_comp_kernel")
             kernel_voxel = module.get_function("forward_voxel_kernel")
+            self.kernel_reflections = module.get_function("prepare_regional_reflections")
             self.mod = module
             self.kernel = kernel
             self.kernel_voxel = kernel_voxel
@@ -1335,46 +1389,30 @@ class ForwardComp:
         cuda.memcpy_htod(d_S, S)
         cuda.memcpy_htod(d_Bs, Bs)
         
-        # Configure kernel launch
-        # threads_per_block = min(512, nr_voxel)
-        # blocks_per_grid = (nr_voxel + threads_per_block - 1) // threads_per_block
-        
-        # # Launch kernel with pre-allocated sparse data
-        # self.kernel_voxel(
-        #     d_voxel_list, d_Us, d_S, d_Bs, self.d_hkl, self.d_hkls_sf,
-        #     self.d_dty_indices, self.d_nnzs_sum, self.d_pixel_exp_y, self.d_pixel_exp_z, self.d_pixel_exp_int,
-        #     self.d_dty_positions, self.d_rot_angles, self.d_RotDet, self.d_param,
-        #     d_output, np.int32(nr_voxel), np.int32(nr_Us),
-        #     block=(threads_per_block, 1, 1),
-        #     grid=(blocks_per_grid, 1)
-        # )
+        table = None
+        try:
+            table = _prepare_regional_reflections(
+                cuda, self.kernel_reflections, d_Us, d_S, d_Bs, self.d_hkl,
+                self.d_rot_angles, self.d_param, nr_Us, int(self.param[2]), nr_voxel)
+            self.kernel_voxel(
+                d_voxel_list, d_Us, d_S, d_Bs, self.d_hkl, self.d_hkls_sf, self.d_hkls_weight,
+                self.d_dty_indices, self.d_nnzs_sum,
+                self.d_pixel_exp_y, self.d_pixel_exp_z, self.d_pixel_exp_int,
+                self.d_dty_positions, self.d_rot_angles, self.d_rot_start_each_dty, self.d_RotDet, self.d_param,
+                d_output, np.int32(nr_voxel), np.int32(nr_Us), table if table is not None else np.uintp(0),
+                block=(64, 1, 1), grid=(nr_voxel, 1)
+            )
+            cuda.memcpy_dtoh(output, d_output)
+        finally:
+            if table is not None:
+                chunk_memory.append(table)
+            for mem in chunk_memory:
+                try:
+                    mem.free()
+                except Exception:
+                    pass
+            self.allocated_memory = [m for m in self.allocated_memory if m not in chunk_memory]
 
-        # new launch: 1 block = 1 voxel
-        # block_size = min(64, nr_Us) # it is unsafe when nr_Us < 32
-        block_size = 64
-        grid_size = nr_voxel
-        self.kernel_voxel(
-            d_voxel_list, d_Us, d_S, d_Bs, self.d_hkl, self.d_hkls_sf, self.d_hkls_weight,
-            self.d_dty_indices, self.d_nnzs_sum,
-            self.d_pixel_exp_y, self.d_pixel_exp_z, self.d_pixel_exp_int,
-            self.d_dty_positions, self.d_rot_angles, self.d_rot_start_each_dty, self.d_RotDet, self.d_param,
-            d_output, np.int32(nr_voxel), np.int32(nr_Us),
-            block=(block_size, 1, 1),
-            grid=(grid_size, 1)
-        )
-        
-        # Copy result back to host
-        cuda.memcpy_dtoh(output, d_output)
-        
-        # Free chunk-specific memory immediately to save GPU memory
-        for mem in chunk_memory:
-            try:
-                mem.free()
-            except:
-                pass
-        # Remove from allocated_memory list
-        self.allocated_memory = [m for m in self.allocated_memory if m not in chunk_memory]
-        
         return output
 
 
