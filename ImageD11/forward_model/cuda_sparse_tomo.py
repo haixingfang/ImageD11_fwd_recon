@@ -179,11 +179,43 @@ def match_grain_sparse_pixels(cf_fwd_sub, sparse_cuda_dict, tol_dty, tol_omega, 
             assignments. Several predictions for the same reflection count only once per pixel.
     """
     sp = sparse_cuda_dict
+    matches, layout, dty = _prepare_matches(cf_fwd_sub, sp, tol_dty, tol_omega, tol_pixel, sparse_dty_unit, batch_size)
+    nrot, dtys, rots, counts, starts, unused = layout
+    pieces = list(matches)
+    if pieces:
+        keep, matched, overlap = [np.concatenate(part) for part in zip(*pieces)]
+    else:
+        keep = matched = np.empty(0, dtype=np.int64)
+        overlap = np.empty(0, dtype=bool)
+    frames = np.searchsorted(starts, keep, side='right') - 1
+    nnzs = np.bincount(frames, minlength=len(counts)).astype(np.int64)
+    offsets = np.cumsum(nnzs, dtype=np.int64) - nnzs
+    origin = offsets[::nrot].copy()
+    sub = dict(dtys=sp['dtys'], rots=sp['rots'], nr_rot_per_dty=nrot, nnzs=nnzs,
+               nnzs_sum=(offsets.reshape(-1, nrot) - origin[:, None]).ravel(), dty_indices=origin,
+               pixel_idx=keep, frame_idx=frames, matched_fwd_idx=matched, ambiguous=overlap,
+               measured_dty=dty[frames])
+    for key in ('rows', 'cols', 'intensities', 'gxyz', 'ds', 'eta_deg', 'rot_angles'):
+        if key in sp:
+            sub[key] = np.asarray(sp[key])[keep]
+    if 'rot_start_each_dty' in sp:
+        sub['rot_start_each_dty'] = sp['rot_start_each_dty']
+    if 'dty_positions' in sp:
+        sub['dty_positions'] = np.asarray(sp['dty_positions'])[keep] if 'rot_angles' in sp else dty
+    if verbose:
+        logging.info('Matched {} of {} sparse pixels ({} ambiguous).'.format(len(keep), len(sp['rows']), overlap.sum()))
+    return sub
+
+
+def _prepare_matches(cf_fwd_sub, sparse_cuda_dict, tol_dty, tol_omega, tol_pixel, sparse_dty_unit, batch_size):
+    """Validate once and share the same assignment rule between individual and whole-map workflows."""
+    sp = sparse_cuda_dict
     if sparse_dty_unit not in ('mm', 'um'):
         raise ValueError("sparse_dty_unit must be 'mm' or 'um'.")
     if not isinstance(batch_size, (int, np.integer)) or batch_size <= 0:
         raise ValueError('batch_size must be a positive integer.')
-    nrot, dtys, rots, counts, starts, unused = _sparse_layout(sp)
+    layout = _sparse_layout(sp)
+    nrot, dtys, rots, counts, starts, unused = layout
     scale = 1000. if sparse_dty_unit == 'mm' else 1.
     if tol_dty is None:
         tol_dty = _half_step(np.unique(dtys))*scale
@@ -197,10 +229,16 @@ def match_grain_sparse_pixels(cf_fwd_sub, sparse_cuda_dict, tol_dty, tol_omega, 
         if values.ndim != 1 or values.size != len(fwd['dty']) or not np.isfinite(values).all():
             raise ValueError('Invalid forward column {}.'.format(key))
     dty = _frame_dty(sp, nrot, dtys, starts, counts, scale)
+    matches = _iter_matches(fwd, sp, layout, dty, scale, tol_dty, tol_omega, tol_pixel, batch_size)
+    return matches, layout, dty
+
+
+def _iter_matches(fwd, sp, layout, dty, scale, tol_dty, tol_omega, tol_pixel, batch_size):
+    """Yield pixel indices, assigned forward rows and ambiguity flags one translation at a time."""
+    nrot, dtys, rots, counts, starts, unused = layout
     rows, cols = np.asarray(sp['rows']), np.asarray(sp['cols'])
     by_dty = np.argsort(fwd['dty'])
     sorted_dty = np.asarray(fwd['dty'][by_dty], dtype=float)
-    pieces = []
     for scan in range(len(dtys)):
         base = scan*nrot
         block = slice(base, base + nrot)
@@ -232,30 +270,7 @@ def match_grain_sparse_pixels(cf_fwd_sub, sparse_cuda_dict, tol_dty, tol_omega, 
                                               first[active], last[active], pred, data,
                                               float(tol_pixel), batch_size, measured[active], tol_dty, indices)
         if hit.size:
-            pieces.append((hit, indices[matched], overlap))
-    if pieces:
-        keep, matched, overlap = [np.concatenate(part) for part in zip(*pieces)]
-    else:
-        keep = matched = np.empty(0, dtype=np.int64)
-        overlap = np.empty(0, dtype=bool)
-    frames = np.searchsorted(starts, keep, side='right') - 1
-    nnzs = np.bincount(frames, minlength=len(counts)).astype(np.int64)
-    offsets = np.cumsum(nnzs, dtype=np.int64) - nnzs
-    origin = offsets[::nrot].copy()
-    sub = dict(dtys=sp['dtys'], rots=sp['rots'], nr_rot_per_dty=nrot, nnzs=nnzs,
-               nnzs_sum=(offsets.reshape(-1, nrot) - origin[:, None]).ravel(), dty_indices=origin,
-               pixel_idx=keep, frame_idx=frames, matched_fwd_idx=matched, ambiguous=overlap,
-               measured_dty=dty[frames])
-    for key in ('rows', 'cols', 'intensities', 'gxyz', 'ds', 'eta_deg', 'rot_angles'):
-        if key in sp:
-            sub[key] = np.asarray(sp[key])[keep]
-    if 'rot_start_each_dty' in sp:
-        sub['rot_start_each_dty'] = sp['rot_start_each_dty']
-    if 'dty_positions' in sp:
-        sub['dty_positions'] = np.asarray(sp['dty_positions'])[keep] if 'rot_angles' in sp else dty
-    if verbose:
-        logging.info('Matched {} of {} sparse pixels ({} ambiguous).'.format(len(keep), len(rows), overlap.sum()))
-    return sub
+            yield hit, indices[matched], overlap
 
 
 def select_sparse_pixels_near_fwd_peaks(sparse_cuda_dict, fwd_peaks, pixel_tol=1, dty_tol=None,
@@ -305,12 +320,27 @@ def build_grain_sinograms(cf, ds):
             (h,k,l,eta>0). Keys sino, hits, proj_scale and ssino follow cuda_forward_calc.
             A grain without assigned pixels has no entry.
     """
+    return _build_grain_sinograms(cf, ds)
+
+
+def _translation_grid(ds):
+    """Check the grid used by both backprojection and translation binning."""
     bins = np.asarray(ds.ybincens, dtype=float)
     if bins.ndim != 1 or bins.size < 2 or not np.isfinite(bins).all():
         raise ValueError('Supply at least two finite translation bin centres.')
     step = (bins[-1] - bins[0])/(len(bins) - 1)
     if step <= 0 or not np.allclose(bins, np.linspace(bins[0], bins[-1], len(bins)), rtol=0, atol=step*1e-3):
         raise ValueError('Tomography requires uniformly increasing ds.ybincens.')
+    return bins, step
+
+
+class _UndefinedOmega(ValueError):
+    """An intensity-weighted reflection direction could not be determined."""
+
+
+def _build_grain_sinograms(cf, ds, pixel_counts=None):
+    """Preserve hit counts also when pixels have already been summed within each frame."""
+    bins, step = _translation_grid(ds)
     if not np.isfinite(cf.dty).all() or not np.isfinite(cf.sum_intensity).all() or np.any(cf.sum_intensity < 0):
         raise ValueError('Check measured translations and nonnegative intensities.')
     iy = np.rint((cf.dty - bins[0])/step).astype(np.int64)
@@ -328,13 +358,14 @@ def build_grain_sinograms(cf, ds):
         size = len(groups)*len(bins)
         intensity = np.asarray(cf.sum_intensity[pos], dtype=float)
         raw = np.bincount(address, weights=intensity, minlength=size).reshape(-1, len(bins))
-        hits = np.bincount(address, minlength=size).reshape(raw.shape)
+        weights = None if pixel_counts is None else pixel_counts[pos]
+        hits = np.bincount(address, weights=weights, minlength=size).astype(np.int64, copy=False).reshape(raw.shape)
         omega = np.radians(np.asarray(cf.omega[pos], dtype=float))
         x = np.bincount(rows, weights=intensity*np.cos(omega))
         y = np.bincount(rows, weights=intensity*np.sin(omega))
         scale = raw.max(axis=1)
         if np.any(np.hypot(x, y) <= np.finfo(float).eps*raw.sum(axis=1)):
-            raise ValueError('Undefined mean omega for a reflection in grain {}.'.format(gid))
+            raise _UndefinedOmega('Undefined mean omega for a reflection in grain {}.'.format(gid))
         angles = np.degrees(np.arctan2(y, x))
         sort = np.argsort(angles, kind='mergesort')
         sino = raw/scale[:, None]
@@ -382,3 +413,184 @@ def recon_grain(sinogram, y0, method='iradon', **kwargs):
     if 'astra_method' in kwargs:
         raise ValueError("Set method='astra' when supplying astra_method.")
     return methods[method](sinogram['ssino'], sinogram['sinoangles'], **kwargs)
+
+
+def _sum_matched_frames(fwd, sparse, layout, matches, assignment):
+    """Compress assigned pixels to one row per (grain, hkl, eta side, frame)."""
+    if assignment not in ('nearest', 'exclusive'):
+        raise ValueError("Use assignment='nearest' or 'exclusive'.")
+    starts = layout[4]
+    intensity = np.asarray(sparse['intensities'])
+    dtype = [('grainID', 'i8'), ('h', 'i4'), ('k', 'i4'), ('l', 'i4'), ('side', '?'), ('frame', 'i8')]
+    pieces = []
+    for pixels, idx, ambiguous in matches:
+        values = intensity[pixels].astype(float)
+        if not np.isfinite(values).all() or np.any(values < 0):
+            raise ValueError('Matched intensities must be finite and nonnegative.')
+        keys = np.empty(len(idx), dtype=dtype)
+        for name in ('grainID', 'h', 'k', 'l'):
+            keys[name] = fwd[name][idx]
+        keys['side'] = fwd['eta'][idx] > 0
+        keys['frame'] = np.searchsorted(starts, pixels, side='right') - 1
+        groups, inverse = np.unique(keys, return_inverse=True)
+        inverse = inverse.ravel()
+        counts = np.bincount(inverse)
+        conflicts = np.bincount(inverse[ambiguous], minlength=len(groups))
+        if assignment == 'exclusive':
+            values[ambiguous] = 0.
+            counts -= conflicts
+        rows = np.empty(len(groups), dtype=dtype + [('total', 'f8'), ('hits', 'i8'), ('ambiguous', 'i8')])
+        for name in groups.dtype.names:
+            rows[name] = groups[name]
+        rows['total'] = np.bincount(inverse, weights=values)
+        rows['hits'] = counts
+        rows['ambiguous'] = conflicts
+        pieces.append(rows)
+    if not pieces:
+        return {}
+    data = np.concatenate(pieces)
+    del pieces
+    order = np.argsort(data['grainID'])
+    ids, starts = np.unique(data['grainID'][order], return_index=True)
+    return dict((int(gid), data[order[start:stop]]) for gid, start, stop in zip(ids, starts, np.r_[starts[1:], len(order)]))
+
+
+def recon_grains(cf_fwd, sparse_cuda_dict, ds, y0, tol_dty, tol_omega, tol_pixel,
+                 sparse_dty_unit='um', assignment='nearest', batch_size=200000,
+                 method='iradon', **kwargs):
+    """Match grains together and reconstruct one image at a time.
+    Args:
+        cf_fwd: Predictions for all competing grains, as a columnfile, dictionary or N x 25 array.
+        sparse_cuda_dict: Raw or filtered sparse pixels. Matching is streamed by translation.
+        ds, y0: Dataset and rotation-axis offset in the units of ds.ybincens.
+        tol_dty, tol_omega, tol_pixel: Half widths [um, deg] and detector radius [pixels].
+        sparse_dty_unit: 'um' or 'mm' for dtys, ds.ybincens and y0.
+        assignment: 'nearest' counts a competing pixel once. 'exclusive' rejects ambiguous pixels.
+        batch_size: Maximum detector search chunk in pixels.
+        method, kwargs: recon_grain backend and options. Shift is set from the actual bin centres.
+    Returns:
+        Iterator of (grain ID, reconstruction or None, diagnostics) for grains with matches.
+        Ambiguities are counted against the nearest owner before any exclusion.
+        Grains without positive signal, defined reflection angles or two nonparallel
+        directions are reported separately. Inspect max_gap_deg for incomplete coverage.
+    """
+    from ImageD11.columnfile import colfile_from_dict
+    bins, step = _translation_grid(ds)
+    if method not in ('iradon', 'mlem', 'astra') or not np.isfinite(y0):
+        raise ValueError('Supply a valid reconstruction method and finite y0.')
+    if 'shift' in kwargs:
+        raise ValueError('Set y0 to register the reconstruction. Do not supply shift separately.')
+    centre = _recon_centre(len(bins), method)
+    kwargs['shift'] = centre - (y0 - bins[0])/step
+    fwd = _forward_columns(cf_fwd)
+    matches, layout, dty = _prepare_matches(fwd, sparse_cuda_dict, tol_dty, tol_omega,
+                                            tol_pixel, sparse_dty_unit, batch_size)
+    rots = layout[2]
+    records = _sum_matched_frames(fwd, sparse_cuda_dict, layout, matches, assignment)
+    del matches, layout, fwd, cf_fwd
+    for gid in sorted(records):
+        rows = records.pop(gid)
+        info = dict(nr_pixels=int(rows['hits'].sum()), nr_ambiguous=int(rows['ambiguous'].sum()),
+                    sum_intensity=float(rows['total'].sum()), nr_reflections=0, max_gap_deg=np.nan)
+        rows = rows[rows['total'] > 0]
+        if not len(rows):
+            info['status'] = 'no_positive_signal'
+            yield gid, None, info
+            continue
+        frame = rows['frame']
+        cf = colfile_from_dict(dict(grainID=rows['grainID'], h=rows['h'], k=rows['k'], l=rows['l'],
+                                    eta=rows['side'], omega=rots[frame], dty=dty[frame], sum_intensity=rows['total']))
+        try:
+            sino = _build_grain_sinograms(cf, ds, rows['hits'])[gid]
+        except _UndefinedOmega:
+            info['status'] = 'undefined_omega'
+            yield gid, None, info
+            continue
+        angles = np.sort(sino['sinoangles'] % 180.)
+        info['nr_reflections'] = len(angles)
+        info['max_gap_deg'] = float(np.diff(np.r_[angles, angles[0] + 180.]).max())
+        if 180. - info['max_gap_deg'] <= 1.e-12:
+            info['status'] = 'insufficient_angles'
+            yield gid, None, info
+            continue
+        image = recon_grain(sino, y0, method=method, **kwargs)
+        info['status'] = 'reconstructed'
+        yield gid, image, info
+
+
+def _recon_centre(size, method):
+    """ASTRA uses the geometric centre. ImageD11 iradon and MLEM use the middle index."""
+    if method == 'astra':
+        return (size - 1)/2.
+    if method not in ('iradon', 'mlem'):
+        raise ValueError('Unknown reconstruction method.')
+    return size//2
+
+
+def transform_recon_to_DS(rec, shape, voxel_size, ystep, bbox=None, method='iradon'):
+    """Sample the tomogram on a centred DS grid without fitting it to the original labels.
+    Args:
+        rec: Two-dimensional unrotated image from recon_grains.
+        shape: Full DS slice shape (ny, nx).
+        voxel_size: Positive scalar or (z, y, x) spacings in the units of ystep.
+        ystep: Translation step in the same length units as voxel_size.
+        bbox: Optional (y0, y1, x0, x1) in DS indices with exclusive upper bounds.
+        method: Reconstruction backend used by recon_grains.
+    Returns:
+        image: Float32 DS crop [y, x]. Samples outside the reconstruction are NaN.
+    """
+    from scipy.ndimage import map_coordinates
+    rec = np.asarray(rec)
+    spacing = np.asarray(voxel_size, dtype=float).ravel()
+    if spacing.size == 1:
+        spacing = np.repeat(spacing, 3)
+    if rec.ndim != 2 or spacing.size != 3 or not np.isfinite(spacing).all() or np.any(spacing <= 0):
+        raise ValueError('Supply a 2D image and positive scalar or (z, y, x) voxel size.')
+    if not np.isfinite(ystep) or ystep <= 0:
+        raise ValueError('ystep must be finite and positive.')
+    ny, nx = shape
+    y0, y1, x0, x1 = (0, ny, 0, nx) if bbox is None else bbox
+    if not (0 <= y0 < y1 <= ny and 0 <= x0 < x1 <= nx):
+        raise ValueError('Crop lies outside the DS slice.')
+    # dty - y0 = -x*sin(omega) - y*cos(omega) = col*cos(omega) - row*sin(omega).
+    x = (np.arange(x0, x1) - (nx - 1)/2.)*(spacing[2]/ystep)
+    y = (np.arange(y0, y1) - (ny - 1)/2.)*(spacing[1]/ystep)
+    rows = _recon_centre(rec.shape[0], method) + x
+    cols = _recon_centre(rec.shape[1], method) - y
+    coords = np.broadcast_arrays(rows[None, :], cols[:, None])
+    return map_coordinates(rec, coords, order=1, mode='constant', cval=np.nan, output=np.float32)
+
+
+def estimate_grain_occupancy(image, grain_mask, reference_mask=None):
+    """Estimate relative tomographic support, retaining signal outside the original grain.
+    Args:
+        image: Registered image crop [y, x].
+        grain_mask: Original grain in this crop.
+        reference_mask: Optional trusted subset of the grain. Otherwise use the eroded
+            interior, falling back to the whole grain if erosion removes all finite voxels.
+    Returns:
+        occupancy, background, reference: Clipped relative contrast and the two medians.
+            Missing background, missing reference or nonpositive contrast gives a NaN map.
+            Occupancy is a relative intensity score, not a calibrated volume fraction.
+    """
+    from scipy.ndimage import binary_erosion
+    image = np.asarray(image)
+    grain = np.asarray(grain_mask, dtype=bool)
+    if image.ndim != 2 or image.shape != grain.shape:
+        raise ValueError('The image and grain mask must have the same 2D shape.')
+    finite = np.isfinite(image)
+    outside = finite & ~grain
+    if reference_mask is None:
+        inside = finite & binary_erosion(grain)
+        if not inside.any():
+            inside = finite & grain
+    else:
+        if np.shape(reference_mask) != image.shape:
+            raise ValueError('Reference mask must match the crop.')
+        inside = finite & grain & np.asarray(reference_mask, dtype=bool)
+    background = float(np.median(image[outside])) if outside.any() else np.nan
+    reference = float(np.median(image[inside])) if inside.any() else np.nan
+    occupancy = np.full(image.shape, np.nan, dtype=np.float32)
+    if reference > background:
+        occupancy[finite] = np.clip((image[finite] - background)/(reference - background), 0., 1.)
+    return occupancy, background, reference
