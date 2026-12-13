@@ -8,6 +8,7 @@ Example for a scan with translations and voxel sizes in um::
     cf = make_cf_for_sinogram(sub, cf_fwd)
     sinos = build_grain_sinograms(cf, ds)
     image = recon_grain(sinos[4], y0, method='iradon')
+    image_gpu = recon_grain(sinos[4], y0, method='astra', astra_method='EM_CUDA', niter=100)
 
 Match competing grains together to avoid counting a measured pixel twice.
 The sinograms use measured intensities. Unmatched bins have no assigned signal.
@@ -348,8 +349,12 @@ def recon_grain(sinogram, y0, method='iradon', **kwargs):
     Args:
         sinogram: One entry from build_grain_sinograms.
         y0: Rotation-axis translation in the units of ds.ybincens.
-        method: 'iradon' or 'mlem' on CPU.
-        kwargs: Options for run_iradon or run_mlem, e.g. workers, pad, shift or MLEM niter.
+        method: 'iradon' or 'mlem' on CPU, or 'astra' for ImageD11's ASTRA backend.
+        kwargs: Override shift and pad [pixels], or supply mask in reconstruction coordinates.
+            For ASTRA, astra_method defaults to 'SIRT_CUDA' (alias 'CUDA'). Other methods
+            are 'EM_CUDA', 'SART_CUDA', 'CGLS_CUDA', 'BP_CUDA', 'FBP_CUDA', 'BP' and 'SIRT'.
+            ASTRA defaults to niter=100. EM_CUDA applies mask after reconstruction.
+            CUDA requests raise an error if unavailable. CPU iradon and mlem accept workers.
     Returns:
         image: Two-dimensional ImageD11 reconstruction in reconstruction coordinates.
     """
@@ -359,7 +364,21 @@ def recon_grain(sinogram, y0, method='iradon', **kwargs):
     shift, pad = sino_shift_and_pad(y0, len(bins), bins[0], bins[1] - bins[0])
     kwargs.setdefault('shift', shift)
     kwargs.setdefault('pad', pad)
+    if method == 'astra':
+        from ImageD11.sinograms.sinogram import run_astra
+        astra_method = kwargs.pop('astra_method', 'SIRT_CUDA').upper()
+        if astra_method == 'CUDA':
+            astra_method = 'SIRT_CUDA'
+        try:
+            import astra
+        except ImportError as error:
+            raise ImportError("method='astra' requires astra-toolbox in the active environment: {}".format(error))
+        if astra_method.endswith('_CUDA') and not astra.use_cuda():
+            raise RuntimeError('{} requires a CUDA-enabled ASTRA installation and an available GPU.'.format(astra_method))
+        return run_astra(sinogram['ssino'], sinogram['sinoangles'], astra_method=astra_method, **kwargs)
     methods = {'iradon': run_iradon, 'mlem': run_mlem}
     if method not in methods:
-        raise ValueError("Use 'iradon' or 'mlem'.")
+        raise ValueError("Use 'iradon', 'mlem' or 'astra'.")
+    if 'astra_method' in kwargs:
+        raise ValueError("Set method='astra' when supplying astra_method.")
     return methods[method](sinogram['ssino'], sinogram['sinoangles'], **kwargs)
