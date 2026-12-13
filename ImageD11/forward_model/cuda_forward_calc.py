@@ -1117,13 +1117,13 @@ def plot_pf(eta, rot, I, eta_bins=1800, rot_bins=3600, downsampling=False):
     return H.T
 
 
-def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_normalized = None, y0 = 0, is_um_by_default = True, int_factor = 100.0, max_grid_dim = 2e9, verbose=1, grain_ids=None, write_output=True):
+def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_normalized = None, y0 = 0, is_um_by_default = True, int_factor = 100.0, max_grid_dim = 2e9, verbose=1, grain_ids=None, write_output=True, DS=None):
     """
     compute forward calculated peaks on the detector for a given grain map using gpu
     Args:
         dset_file (str): dataset file name
         phase_str (str): phase name
-        grainmap_fille (str): default select the tensor map after strain refinement
+        grainmap_file (str): TensorMap path. Defaults to the refined map when DS is omitted.
         dsmax (float): maximum d-start [angstrom^-1]
         SF_normalized (numpy array): normalized structure factor for each hkl family
         y0 (float): shift of center-of-rotation in microns
@@ -1133,6 +1133,8 @@ def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_nor
         verbose (int): 0, 1 or 2, verbose level
         grain_ids (array-like or None): keep only these grain IDs from the grain map; None keeps all voxels
         write_output (bool): write the fpks_cuda.h5 file; False avoids overwriting an existing file
+        DS (dict): In-memory map with labels (z, y, x), U and B (z, y, x, 3, 3)
+            and voxel_size (scalar or z, y, x). Supply either DS or grainmap_file.
     Returns:
         output (numpy array): fwd_peaks N*25, compatible with ImageD11.forward_model.io.write_fwd_peaks and ImageD11.forward_model.io.read_fwd_peaks
                               0-4 grainID, voxel_zyx, weight
@@ -1140,8 +1142,23 @@ def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_nor
                               8-14 dty rot 2-theta-deg eta-deg hkl
                               15-19 g_xyz, dety(pixel), detz(pixel)
                               20-24 lorentz, polarization, transmission, sum_intensity, ds
-        gm (class): grain map instance from ImageD11.forward_model.grainmaps.grainmap
+        cf_fwd (columnfile): forward peaks in ImageD11 column format, or None if conversion fails
+        gm (class): grain map instance. An input DS is referenced directly without copying.
     """
+    if DS is not None:
+        if grainmap_file is not None:
+            raise ValueError('Supply either DS or grainmap_file, not both.')
+        if not isinstance(DS, dict):
+            raise TypeError('DS must be a grain map dictionary, e.g. gm.DS.')
+        missing = [key for key in ('labels', 'U', 'B', 'voxel_size') if key not in DS]
+        if missing:
+            raise ValueError('Missing DS keys: {}'.format(', '.join(missing)))
+        shape = np.shape(DS['labels'])
+        if len(shape) != 3 or any(np.shape(DS[key]) != shape + (3, 3) for key in ('U', 'B')):
+            raise ValueError('DS labels, U and B must share the same (z, y, x) grid with 3 x 3 matrices.')
+        size = np.asarray(DS['voxel_size'])
+        if size.shape not in ((), (1,), (3,)) or not np.isfinite(size).all() or np.any(size <= 0):
+            raise ValueError('DS voxel_size must be a positive scalar or three positive (z, y, x) spacings.')
     start = time.perf_counter()
     ds = ImageD11.sinograms.dataset.load(dset_file)
     if verbose >= 1:
@@ -1186,12 +1203,15 @@ def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_nor
         from ImageD11.forward_model.cuda_forward_comp import get_SF_normalized_from_cf
         hkls, hkls_sf = get_SF_normalized_from_cf([], ucell, dsmax=dsmax, SF_normalized=SF_normalized)
 
-    # load the grain map
-    if grainmap_file is None:
-        grainmap_file = get_grainmap_file_from_ds(ds, phase_str, combined_map=False)
-    if verbose >= 1:
-        logging.info("Loading grain map from {}".format(grainmap_file))
-    gm = grainmaps.grainmap(filename = grainmap_file, crystal_system=crystal_system)
+    if DS is not None:
+        gm = grainmaps.grainmap(crystal_system=crystal_system)
+        gm.DS = DS
+    else:
+        if grainmap_file is None:
+            grainmap_file = get_grainmap_file_from_ds(ds, phase_str, combined_map=False)
+        if verbose >= 1:
+            logging.info("Loading grain map from {}".format(grainmap_file))
+        gm = grainmaps.grainmap(filename=grainmap_file, crystal_system=crystal_system)
     label_list, pos_list, U_list, B_list, Rmax, _ = get_voxel_list_from_DS(gm.DS, is_um_by_default=is_um_by_default, grain_ids=grain_ids)
 
     # prepare input for cuda gpu

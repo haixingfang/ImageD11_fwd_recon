@@ -3,7 +3,7 @@
 Example for a scan with translations and voxel sizes in um::
 
     peaks, cf_fwd, gm = fwd_peaks_for_grain_ids(dset_file, phase_str, [4, 11],
-                                               grainmap_file=grainmap_file, y0=y0)
+                                               DS=DS, y0=y0)
     sub = match_grain_sparse_pixels(cf_fwd, sparse_cuda_dict, tol_dty, tol_omega, tol_pixel)
     cf = make_cf_for_sinogram(sub, cf_fwd)
     sinos = build_grain_sinograms(cf, ds)
@@ -27,17 +27,19 @@ __email__ = 'haixingfang868@gmail.com'
 def fwd_peaks_for_grain_ids(dset_file, phase_str, grain_ids,
                             grainmap_file=None, dsmax=None, SF_normalized=None,
                             y0=0, is_um_by_default=True, int_factor=100.0,
-                            max_grid_dim=2e9, verbose=1):
+                            max_grid_dim=2e9, verbose=1, DS=None):
     """Project selected labels in the original map coordinates without writing fpks_cuda.h5.
     Args:
         dset_file, phase_str: ImageD11 dataset path and phase name.
         grain_ids: One integer label or a sequence of labels from the same phase.
-        grainmap_file: TensorMap HDF5 path or None for the default refined map.
+        grainmap_file: TensorMap HDF5 path. The default refined map is used if both inputs are omitted.
         dsmax, SF_normalized: Reciprocal cutoff [1/Angstrom] and ring weights.
         y0, is_um_by_default: Axis offset and map voxel sizes in um if True, mm otherwise.
         int_factor, max_grid_dim, verbose: Options passed to ds_fwd_calc.
+        DS: In-memory grain map with labels, U, B and voxel_size. Omit grainmap_file when supplied.
     Returns:
         fwd_peaks, cf_fwd, gm: N x 25 array, columnfile and grain map. Forward dty is always in um.
+            For an in-memory map, gm.DS references the input dictionary.
     """
     from ImageD11.forward_model import cuda_forward_calc
     if grain_ids is None:
@@ -48,7 +50,7 @@ def fwd_peaks_for_grain_ids(dset_file, phase_str, grain_ids,
         dset_file, phase_str, grainmap_file=grainmap_file, dsmax=dsmax,
         SF_normalized=SF_normalized, y0=y0, is_um_by_default=is_um_by_default,
         int_factor=int_factor, max_grid_dim=max_grid_dim, verbose=verbose,
-        grain_ids=grain_ids, write_output=False)
+        grain_ids=grain_ids, write_output=False, DS=DS)
 
 
 def _forward_columns(peaks):
