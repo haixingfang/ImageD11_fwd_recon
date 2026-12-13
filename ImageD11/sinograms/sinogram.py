@@ -472,41 +472,37 @@ def run_astra(
     proj_geom = astra.create_proj_geom("parallel", 1.0, sino.shape[0], angles)
     if shift != 0:
         proj_geom = astra.functions.geom_postalignment(proj_geom, shift)
-    proj_id = astra.create_projector("linear", proj_geom, vol_geom)
-    proj_data_id = astra.data2d.create("-sino", proj_geom, data=sino.T)
-    if astra_method == "EM_CUDA":
-        # initialise with ones
-        rec_id = astra.data2d.create("-vol", vol_geom, 1.0)
-    else:
-        rec_id = astra.data2d.create("-vol", vol_geom, 0.0)
+    proj_id = proj_data_id = rec_id = mask_id = alg_id = None
+    try:
+        cfg = astra.creators.astra_dict(astra_method)
+        if "CUDA" not in astra_method:
+            proj_id = astra.create_projector("linear", proj_geom, vol_geom)
+            cfg["ProjectorId"] = proj_id
+        proj_data_id = astra.data2d.create("-sino", proj_geom, data=sino.T)
+        initial = 1.0 if astra_method == "EM_CUDA" else 0.0
+        rec_id = astra.data2d.create("-vol", vol_geom, initial)
+        cfg["ProjectionDataId"] = proj_data_id
+        cfg["ReconstructionDataId"] = rec_id
+        cfg["option"] = {}
+        if astra_method != "EM_CUDA":
+            cfg["option"]["MinConstraint"] = 0
+            cfg["option"]["MaxConstraint"] = 1
 
-    cfg = astra.creators.astra_dict(astra_method)
+        if mask is not None:
+            mask_id = astra.data2d.create("-vol", vol_geom, mask)
+            cfg["option"]["ReconstructionMaskId"] = mask_id
 
-    if "CUDA" not in astra_method:
-        cfg["ProjectorId"] = proj_id
-    cfg["ProjectionDataId"] = proj_data_id
-    cfg["ReconstructionDataId"] = rec_id
-    cfg["option"] = {}
-    if astra_method != "EM_CUDA":
-        cfg["option"]["MinConstraint"] = 0
-        cfg["option"]["MaxConstraint"] = 1
-
-    if mask is not None:
-        mask_id = astra.data2d.create("-vol", vol_geom, mask)
-        cfg["option"]["ReconstructionMaskId"] = mask_id
-
-    alg_id = astra.algorithm.create(cfg)
-    astra.algorithm.run(alg_id, iterations=niter)
-    recon = astra.data2d.get(rec_id)
-
-    # Clean up.
-    astra.algorithm.delete(alg_id)
-    astra.data2d.delete(rec_id)
-    astra.projector.delete(proj_id)
-    astra.projector.delete(proj_data_id)
-
-    if mask is not None:
-        astra.data2d.delete(mask_id)
+        alg_id = astra.algorithm.create(cfg)
+        astra.algorithm.run(alg_id, iterations=niter)
+        recon = astra.data2d.get(rec_id)
+    finally:
+        if alg_id is not None:
+            astra.algorithm.delete(alg_id)
+        for data_id in (mask_id, rec_id, proj_data_id):
+            if data_id is not None:
+                astra.data2d.delete(data_id)
+        if proj_id is not None:
+            astra.projector.delete(proj_id)
 
     if astra_method == "EM_CUDA" and manual_mask is not None:
         # manually mask
