@@ -14,7 +14,7 @@ __author__ = 'Haixing Fang'
 __email__ = 'haixingfang868@gmail.com'
 
 
-def get_grain_properties(DS, margin, grain_ids=None):
+def get_grain_properties(DS, margin=25, grain_ids=None):
     """Group indexed voxels once, including grain zero and nonconsecutive labels.
     Args:
         DS: Single-slice grain map with labels [1, ny, nx].
@@ -90,26 +90,28 @@ def _slice_mask(mask, shape):
     return mask.astype(bool)
 
 
-def reconstruct_grainmap(dset_file, phase_str, DS, sparse_cuda_dict, y0, tol_dty, tol_omega,
-                         tol_pixel, margin, occupancy_threshold, grain_ids=None, ds=None,
-                         fwd_peaks=None, sparse_dty_unit='um', voxel_size_unit='um',
+def reconstruct_grainmap(dset_file, phase_str, DS, sparse_cuda_dict, y0, tol_dty=None, tol_omega=None,
+                         tol_pixel=1.5, margin=25, occupancy_threshold=0.5, grain_ids=None,
+                         fwd_peaks=None, sparse_dty_unit='um',
                          method='iradon', assignment='nearest', projection_batch=None,
                          forward_options=None, sample_mask=None, reference_mask=None,
                          verbose=1, **recon_options):
     """Reconstruct relative grain support from jointly matched sparse intensities.
     Args:
-        dset_file, phase_str: ImageD11 dataset path and phase used for CUDA projection.
+        dset_file, phase_str: ImageD11 dataset path for scan geometry and phase for projection.
         DS: Single-slice forward map. labels, voxel_size and a sample mask are required.
+            voxel_size is a scalar or (z, y, x) in um. For maps in mm set DS['voxel_size_unit'] to 'mm'.
             U and B are also needed for projection. All selected labels must be in one phase.
         sparse_cuda_dict: Rectangular measured sparse scans, including their actual omega values.
         y0: Rotation-axis position in ds.ybincens units.
-        tol_dty, tol_omega, tol_pixel: Matching half widths [um, deg] and radius [pixels].
-        margin: Crop margin in DS pixels. Include space outside each grain for background.
-        occupancy_threshold: Score in (0, 1] used only for diagnostic support and overlaps.
+        tol_dty: Matching half-width [um]. None uses half the absolute dataset translation step.
+        tol_omega: Matching half-width [deg]. None uses one absolute dataset rotation step.
+        tol_pixel: Detector radius [pixels], default 1.5.
+        margin: Extra DS pixels around each grain for background estimation, default 25.
+        occupancy_threshold: Diagnostic support threshold in (0, 1], default 0.5.
         grain_ids: IDs to project together, or None for the whole indexed slice.
-        ds: Optional loaded dataset. Otherwise load dset_file.
         fwd_peaks: Optional existing forward array or columnfile. Only selected IDs compete.
-        sparse_dty_unit, voxel_size_unit: Independent 'um' or 'mm' for the motor and DS.
+        sparse_dty_unit: 'um' or 'mm' for the motor, dataset translation axis and y0.
         method, assignment: 'iradon', 'mlem' or 'astra', and 'nearest' or 'exclusive'.
         projection_batch: Optional number of grains per CUDA call. Matching remains joint.
         forward_options: Optional dsmax, SF_normalized, max_grid_dim, int_factor or verbose.
@@ -124,7 +126,13 @@ def reconstruct_grainmap(dset_file, phase_str, DS, sparse_cuda_dict, y0, tol_dty
             unique support. Missing and unknown masks distinguish weak from absent evidence.
             For a subset, these diagnostics refer only to the selected competition.
     """
+    from ImageD11.sinograms import dataset
+    if 'ds' in recon_options or 'voxel_size_unit' in recon_options:
+        raise TypeError("Remove ds and voxel_size_unit. Scan geometry comes from dset_file and voxel spacing from DS.")
     units = {'um': 1., 'mm': 1000.}
+    voxel_size_unit = DS.get('voxel_size_unit', 'um')
+    if isinstance(voxel_size_unit, bytes):
+        voxel_size_unit = voxel_size_unit.decode('ascii')
     if sparse_dty_unit not in units or voxel_size_unit not in units:
         raise ValueError("Specify 'mm' or 'um' for both length units.")
     if not np.isfinite(y0) or not 0 < occupancy_threshold <= 1:
@@ -137,10 +145,13 @@ def reconstruct_grainmap(dset_file, phase_str, DS, sparse_cuda_dict, y0, tol_dty
     sample = _slice_mask(DS['mask'] if sample_mask is None else sample_mask, labels.shape)
     if reference_mask is not None:
         reference_mask = _slice_mask(reference_mask, labels.shape)
-    if ds is None:
-        from ImageD11.sinograms import dataset
-        ds = dataset.load(dset_file)
+    ds = dataset.load(dset_file)
     _, step = tomo._translation_grid(ds)
+    # Forward peaks and the detector matcher always express dty in um.
+    if tol_dty is None:
+        tol_dty = abs(ds.ystep)*units[sparse_dty_unit]/2.
+    if tol_omega is None:
+        tol_omega = abs(ds.ostep)
     scale = units[sparse_dty_unit]/units[voxel_size_unit]
     voxel_size = np.asarray(DS['voxel_size'], dtype=float)
     if fwd_peaks is None:
