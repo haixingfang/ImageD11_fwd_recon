@@ -665,12 +665,13 @@ def get_grainmap_file_from_ds(ds, phase_str, combined_map=False):
     return grainmap_file
 
 
-def get_voxel_list_from_DS(DS, is_um_by_default=True):
+def get_voxel_list_from_DS(DS, is_um_by_default=True, grain_ids=None):
     """
     get pos, U, B, Rmax list from DS grain map
     Args:
         DS (dict): grain map dictionary, normally obtained by grainmaps.grainmap(filename), containing U, B, UBI, eps_sample etc.
         is_um_by_default (bool): flag of default voxel size unit
+        grain_ids (array-like or None): keep only voxels whose labels are in this list; None keeps every valid voxel
     Returns:
         label_list (numpy array): N*5 array of label, ind_zyx and weight [mm]
         pos_list (numpy array): N*3 array of sample position in sample coordinate system, follows xyz [mm]
@@ -686,18 +687,36 @@ def get_voxel_list_from_DS(DS, is_um_by_default=True):
     assert len(DS['U'].shape)==5, "DS shape must follow z, y, x etc."
     dim = np.asarray(DS['U'].shape[:3])
     mask = (DS['labels'] > -1) & (~np.isnan(DS['U'][:, :, :, 0, 0])) & (~np.isnan(DS['B'][:, :, :, 0, 0]))
+    if grain_ids is not None:
+        grain_ids = np.asarray(grain_ids).ravel()
+        if not grain_ids.size or grain_ids.dtype.kind not in 'iu' or np.any(grain_ids < 0):
+            raise ValueError('grain_ids must contain nonnegative integer labels.')
+        # Attenuation uses the full sample radius even when projecting one grain.
+        sample_y = np.flatnonzero(mask.any(axis=(0, 2)))
+        sample_x = np.flatnonzero(mask.any(axis=(0, 1)))
+        mask &= np.isin(DS['labels'], grain_ids)
+        missing = np.setdiff1d(grain_ids, DS['labels'][mask])
+        if missing.size:
+            raise ValueError('No valid voxels for grain IDs {}.'.format(missing.tolist()))
     mask_ind = np.argwhere(mask==True)
     print('Found {} valid voxels from grain map with a shape of {}'.format(mask_ind.shape[0], dim))
     if is_um_by_default:
-        pos = (mask_ind - dim/2 + 0.5)*DS['voxel_size']/1000 # follows zyx
+        pos = (mask_ind - dim/2. + 0.5)*DS['voxel_size']/1000 # follows zyx
     else:
-        pos = (mask_ind - dim/2 + 0.5)*DS['voxel_size']      # follows zyx
-        if any(DS['voxel_size'] < 0.02):
+        pos = (mask_ind - dim/2. + 0.5)*DS['voxel_size']      # follows zyx
+        if np.any(np.asarray(DS['voxel_size']) < 0.02):
             print('OK: voxel size should be in unit of mm, which is consistent with is_um_by_default as False !')
         else:
             print('Warning: voxel size seems to be in unit of um; but I got is_um_by_default as False, you might want to double check !')
     pos_list = pos[:, ::-1]                         # follows xyz [mm]   
-    Rmax = np.sqrt((np.max(pos_list[:,0]) - np.min(pos_list[:,0]))**2 + (np.max(pos_list[:,1]) - np.min(pos_list[:,1]))**2)/2 # sample radius [mm] 
+    if grain_ids is None:
+        Rmax = np.sqrt(np.ptp(pos_list[:, 0])**2 + np.ptp(pos_list[:, 1])**2)/2
+    else:
+        bounds = np.array([[0, sample_y[0], sample_x[0]], [0, sample_y[-1], sample_x[-1]]])
+        sample_pos = (bounds - dim/2. + 0.5)*DS['voxel_size']
+        if is_um_by_default:
+            sample_pos = sample_pos/1000.
+        Rmax = np.sqrt(np.ptp(sample_pos[:, 2])**2 + np.ptp(sample_pos[:, 1])**2)/2
     U_list = DS['U'][mask_ind[:, 0], mask_ind[:, 1], mask_ind[:, 2], :, :]
     B_list = DS['B'][mask_ind[:, 0], mask_ind[:, 1], mask_ind[:, 2], :, :]
     # Reshape to (n_voxels, 9)
@@ -1098,7 +1117,7 @@ def plot_pf(eta, rot, I, eta_bins=1800, rot_bins=3600, downsampling=False):
     return H.T
 
 
-def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_normalized = None, y0 = 0, is_um_by_default = True, int_factor = 100.0, max_grid_dim = 2e9, verbose=1):
+def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_normalized = None, y0 = 0, is_um_by_default = True, int_factor = 100.0, max_grid_dim = 2e9, verbose=1, grain_ids=None, write_output=True):
     """
     compute forward calculated peaks on the detector for a given grain map using gpu
     Args:
@@ -1112,6 +1131,8 @@ def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_nor
         int_factor (float): intensity pre-factor
         max_grid_dim (int): maximum grid dimension 0, e.g. Maximum grid dimensions: 2147483647, 65535, 65535 for 48 GB A40 GPU
         verbose (int): 0, 1 or 2, verbose level
+        grain_ids (array-like or None): keep only these grain IDs from the grain map; None keeps all voxels
+        write_output (bool): write the fpks_cuda.h5 file; False avoids overwriting an existing file
     Returns:
         output (numpy array): fwd_peaks N*25, compatible with ImageD11.forward_model.io.write_fwd_peaks and ImageD11.forward_model.io.read_fwd_peaks
                               0-4 grainID, voxel_zyx, weight
@@ -1156,9 +1177,9 @@ def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_nor
             logging.error("Failed to compute hkls_sf: {}".format(e))
             logging.info("I am going to roughly estimate the structure factor")
             _, hkls = forward_model.get_hkls(ucell, dsmax = dsmax, verbose = verbose)
-            hkls_sf = np.array(hkls.shape[0], dtype='float')
+            hkls_sf = np.empty(hkls.shape[0], dtype='float')
             for i,hkl in enumerate(hkls):
-                hkls_sf[i] = 1 / (hkl[0]**2 + hkl[1]**2 + hkl[2]**2)
+                hkls_sf[i] = 1.0 / (hkl[0]**2 + hkl[1]**2 + hkl[2]**2)
             hkls_sf = hkls_sf/max(hkls_sf)*100
     else:
         ucell.makerings(dsmax+0.1)
@@ -1171,7 +1192,7 @@ def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_nor
     if verbose >= 1:
         logging.info("Loading grain map from {}".format(grainmap_file))
     gm = grainmaps.grainmap(filename = grainmap_file, crystal_system=crystal_system)
-    label_list, pos_list, U_list, B_list, Rmax, _ = get_voxel_list_from_DS(gm.DS, is_um_by_default=is_um_by_default)
+    label_list, pos_list, U_list, B_list, Rmax, _ = get_voxel_list_from_DS(gm.DS, is_um_by_default=is_um_by_default, grain_ids=grain_ids)
 
     # prepare input for cuda gpu
     RotDet = p['RotDet']
@@ -1184,8 +1205,7 @@ def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_nor
                [0,           1,         0],
                [-np.sin(w),         0,  np.cos(w)]], dtype='float') # note the difference between W and WI, ImageD11.transform.compute_g_from_k
         S = np.dot(W, S)
-    rot_angles = ds.omega[0]
-    rot_angles.sort()
+    rot_angles = np.sort(ds.omega[0])
     nr_rot = ds.omega[0].shape[0]
     nr_hkl = hkls.shape[0]
     if is_um_by_default:
@@ -1207,6 +1227,8 @@ def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_nor
 
     # Process data in chunks with optional garbage collection
     chunk_size = int(0.95*max_grid_dim/(nr_hkl*2*25)) # add a factor of 0.95 for safety
+    if chunk_size < 1:
+        raise ValueError('max_grid_dim is too small for one voxel and {} reflections.'.format(nr_hkl))
     n_voxels = pos_list.shape[0]
     n_chunks = (n_voxels + chunk_size - 1) // chunk_size
     
@@ -1252,17 +1274,18 @@ def ds_fwd_calc(dset_file, phase_str, grainmap_file = None, dsmax = None, SF_nor
             if verbose >= 1:
                 logging.warning('Failed to convert forward peaks to CF format: {}'.format(str(e)))
         # Write forward peaks to file
-        try:
-            io.write_fwd_peaks(fwd_peaks, output_folder=ds.analysispath, fname_prefix='fpks_cuda', fname_with_dty = False, verbose=verbose)
-        except TypeError as e:
-            if "unexpected keyword argument" in str(e) and "fname_with_dty" in str(e):
-                # Specific error: wrong keyword argument name
-                if verbose >= 1:
-                    logging.warning("Parameter name issue in write_fwd_peaks: {}".format(e))
-                    logging.info("Trying without using fname_with_dty...")
-                io.write_fwd_peaks(fwd_peaks, output_folder=ds.analysispath, fname_prefix='fpks_cuda', verbose=verbose)
-        except Exception as e:
-            logging.error("Failed to write forward peaks to file: {}".format(e))
+        if write_output:
+            try:
+                io.write_fwd_peaks(fwd_peaks, output_folder=ds.analysispath, fname_prefix='fpks_cuda', fname_with_dty = False, verbose=verbose)
+            except TypeError as e:
+                if "unexpected keyword argument" in str(e) and "fname_with_dty" in str(e):
+                    # Specific error: wrong keyword argument name
+                    if verbose >= 1:
+                        logging.warning("Parameter name issue in write_fwd_peaks: {}".format(e))
+                        logging.info("Trying without using fname_with_dty...")
+                    io.write_fwd_peaks(fwd_peaks, output_folder=ds.analysispath, fname_prefix='fpks_cuda', verbose=verbose)
+            except Exception as e:
+                logging.error("Failed to write forward peaks to file: {}".format(e))
     else:
         fwd_peaks = None
         cf_fwd = None
