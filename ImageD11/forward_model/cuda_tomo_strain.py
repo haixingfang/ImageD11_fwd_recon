@@ -103,7 +103,7 @@ def _split(states, stride):
     return pairs[held]
 
 
-def _match(states, sparse, window, unit, assignment, reserved):
+def _match(states, sparse, window, unit, assignment, reserved, clean_holdout=False, reopen=True):
     """Return training rows and initially held observations with immutable pixel IDs."""
     dt, dw, radius = window
     offsets = np.cumsum([0]+[len(s['ids']) for s in states])
@@ -121,6 +121,7 @@ def _match(states, sparse, window, unit, assignment, reserved):
     frozen = []
     rows = [[[], []] for s in states]
     conflicts = np.zeros(len(states), dtype=np.int64)
+    candidates = np.zeros_like(conflicts)
     for pixels, idx, ambiguous in matches:
         if reserved is not None:
             # A validation pixel cannot later train a different reflection or grain.
@@ -132,7 +133,9 @@ def _match(states, sparse, window, unit, assignment, reserved):
         else:
             frozen.append(pixels[held[idx]])
         owner = np.searchsorted(offsets[1:], idx, side='right')
-        conflicts += np.bincount(owner[ambiguous], minlength=len(states))
+        training = ~held[idx]
+        candidates += np.bincount(owner[training], minlength=len(states))
+        conflicts += np.bincount(owner[training & ambiguous], minlength=len(states))
         frame = np.searchsorted(starts, pixels, side='right') - 1
         data = np.column_stack((dt_um[frame], rots[frame], sparse['cols'][pixels],
                                 sparse['rows'][pixels], sparse['intensities'][pixels], idx-offsets[owner]))
@@ -144,13 +147,18 @@ def _match(states, sparse, window, unit, assignment, reserved):
                 mask &= ~ambiguous
             for k in range(2 if reserved is None else 1):
                 use = mask & (held[idx] == k)
+                if k and clean_holdout:
+                    use &= ~ambiguous
                 if use.any():
                     rows[i][k].append(data[use])
-    for state, pieces, count in zip(states, rows, conflicts):
+    for state, pieces, count, total in zip(states, rows, conflicts, candidates):
+        state['ambiguity'] = dict(nr_candidates=int(total), nr_ambiguous=int(count),
+                                  nr_excluded=int(count) if assignment == 'exclusive' else 0,
+                                  ambiguous_fraction=float(count)/int(total) if total else np.nan)
         state['ambiguous'] = int(count)
         current = np.vstack(pieces[0]) if pieces[0] else np.empty((0, 6))
-        if state.get('stable') and not np.array_equal(current, state['train']):
-            state['stable'] = False
+        if reopen and state.get('stable') and not np.array_equal(current, state['train']):
+            state.update(stable=False, plateau=0, stop_reason=None)
         state['train'] = current
         if reserved is None:
             state['validation'] = np.vstack(pieces[1]) if pieces[1] else np.empty((0, 6))
@@ -192,7 +200,7 @@ def _prepare(state, rows, config, window):
     sample = np.vstack(samples)
     group = np.repeat(np.arange(len(counts)), counts)
     measured = strain._normalise(sample[:, 4], group, np.asarray(counts))
-    return dict(obs=np.ascontiguousarray(sample[:, :4]), measured=measured, raw=sample[:, 4],
+    return dict(obs=np.ascontiguousarray(sample[:, :4]), measured=measured, raw=sample[:, 4].copy(),
                 group=group, cuts=np.r_[0, np.cumsum(counts)], hkle=np.asarray(keys),
                 limits=np.vstack(limits).astype(np.int32), config=config,
                 initial=coord[use], ids=state['ids'][use], events=state['events'][use], geom=state['geom'])
@@ -256,7 +264,7 @@ def _sinogram_loss(rays, values):
 
 
 def _shape_step(model, field, occupancy, relaxation):
-    rays = _rays(model.data)
+    rays = model.data.get('rays') or _rays(model.data)
     predicted = model.evaluate(field, occupancy)[0]
     before, residual = _sinogram_loss(rays, predicted)
     grad = model.evaluate(field, occupancy, residual=residual)
@@ -368,26 +376,72 @@ def _subgrains(state, size, strength, bound):
     return identity[labels], np.kron(penalty, np.eye(6))*(strength/bound**2), labels
 
 
-def _score(state, rows, config, window, backend):
-    data = _prepare(state, rows, config, window)
-    if data is None:
-        return None
-    model = profiles.ProfileModel(data, state['basis'], backend)
-    try:
-        values = model.evaluate(state['field'], state['occupancy'])[0]
-        return _distance(data, values), len(data['obs']), len(data['cuts'])-1
-    finally:
-        model.close()
+def _snapshot(state, field, weights, coeff, region=None):
+    # Updates replace arrays, so history can share them without retaining event tables.
+    candidate = dict(strain=field, occupancy=weights, coefficients=coeff)
+    if region is not None:
+        candidate.update(coefficients=state['coefficients'], offsets=coeff, subgrain_ids=region)
+    return candidate
+
+
+def _bounded_step(state, model, info, weights, field, coeff, penalty, window, retries, region):
+    """Keep a local step within the current matching window before rematching."""
+    initial = state['field']
+    start = state['coefficients'] if region is None else np.zeros_like(coeff)
+    alpha = 1.
+    info['candidate'] = _snapshot(state, field, weights, coeff, region)
+    for trial in range(retries+1):
+        current = field if not trial else initial + alpha*(field-initial)
+        c = coeff if not trial else start + alpha*(coeff-start)
+        try:
+            coords = _coordinates(dict(state, field=current))
+            shift = _shifts(coords, state['coords'])
+        except ValueError:
+            shift = np.full(3, np.inf)
+        if not trial:
+            info.update(proposed_max_shift=shift, proposed_train_after=info['train_after'],
+                        limiting_axes=[name for name, value, limit in zip(('dty', 'omega', 'detector'), shift, window)
+                                       if value >= limit])
+        info['backtracks'] = trial
+        if not np.isfinite(shift).all():
+            reason = 'invalid_projection'
+        elif np.any(shift >= window):
+            reason = 'outside_window'
+        else:
+            if trial:
+                error = _distance(model.data, model.evaluate(current, weights)[0])
+                decrease = info['train_before']-error
+                cost = np.dot(c.ravel(), np.dot(penalty, c.ravel()))
+                old_cost = np.dot(start.ravel(), np.dot(penalty, start.ravel()))
+                if not (decrease >= 0. and decrease > cost-old_cost):
+                    reason = 'no_descent'
+                    alpha *= 0.5
+                    continue
+                info['proposal'] = info['candidate']
+                info['candidate'] = _snapshot(state, current, weights, c, region)
+                info['train_after'] = error
+            info.update(step_scale=alpha, max_shift=shift, applied=True,
+                        strain_change=float(np.max(abs(current-initial))))
+            state.update(occupancy=weights, field=current, coords=coords)
+            if region is None:
+                state['coefficients'] = c
+            else:
+                state.update(offsets=c, subgrain_ids=region)
+            return
+        alpha *= min(0.5, 0.9/np.max(shift/window)) if np.isfinite(shift).all() else 0.5
+    info.update(status=reason, step_scale=0., applied=False)
 
 
 def _iteration(state, config, window, backend, bound, penalty, iterations, tolerance,
-               condition_limit, relaxation, subgrain_size=None):
-    data = _prepare(state, state['train'], config, window)
+               condition_limit, relaxation, max_backtracks, subgrain_size=None):
+    data = state['fixed'] if not state['history'] else _prepare(state, state['train'], config, window)
+    region = None
     if data is None:
-        return dict(status='insufficient_data')
+        return dict(status='insufficient_data', stage='affine' if subgrain_size is None else 'subgrain',
+                    **state['ambiguity'])
     old = state['occupancy']
     info = dict(nr_samples=len(data['obs']), nr_reflections=len(data['cuts'])-1,
-                nr_ambiguous=state['ambiguous'])
+                **state['ambiguity'])
     if subgrain_size is None:
         basis = state['basis']
         coeff = state['coefficients']
@@ -410,65 +464,197 @@ def _iteration(state, config, window, backend, bound, penalty, iterations, toler
             info.update(sinogram_before=before, sinogram_after=after)
         field, candidate, solver = _solve(model, base, occupancy, coeff, regularizer, bound,
                                           iterations, tolerance, condition_limit)
+        info.update(solver)
+        info.update(volume=float(occupancy.sum()), nr_changed=int(np.count_nonzero(
+            (occupancy >= 0.5) != (old >= 0.5))), occupancy_change=float(np.max(abs(occupancy-old))))
+        if (solver['status'] == 'poor_conditioning'
+                or (subgrain_size is not None and solver['status'] != 'converged')
+                or (not solver['steps'] and np.array_equal(old, occupancy) and solver['status'] != 'converged')):
+            info['candidate'] = _snapshot(state, field, occupancy, candidate, region)
+            return info
+        # A terminal regional correction has no subsequent rematching pass.
+        retries = max_backtracks if region is None else 0
+        _bounded_step(state, model, info, occupancy, field, candidate, regularizer, window, retries, region)
     finally:
         model.close()
-    info.update(solver)
-    if solver['status'] == 'poor_conditioning' or (subgrain_size is not None and solver['status'] != 'converged'):
-        return info
-    if not solver['steps'] and np.array_equal(old, occupancy) and solver['status'] != 'converged':
-        return info
-    try:
-        coords = profiles.project(state['events'], state['ids'], profiles.inverse_stretch(field),
-                                  state['geom'])[0]
-    except ValueError:
-        info['status'] = 'invalid_projection'
-        return info
-    shift = _shifts(coords, state['coords'])
-    info.update(max_shift=shift, volume=float(occupancy.sum()), nr_changed=int(np.count_nonzero(
-        (occupancy >= 0.5) != (old >= 0.5))), occupancy_change=float(np.max(abs(occupancy-old))),
-        strain_change=float(np.max(abs(field-state['field']))))
-    if np.any(shift >= window):
-        info['status'] = 'outside_window'
-        return info
-    state.update(occupancy=occupancy, field=field, coords=coords)
-    if subgrain_size is None:
-        state['coefficients'] = candidate
-    else:
-        state.update(offsets=candidate, subgrain_ids=region)
-    info['applied'] = True
     return info
 
+
+def _scores(state, data, backend, field, weights):
+    """Score the original samples with immutable reflection assignments and windows."""
+    model = profiles.ProfileModel(data, state['basis'], backend)
+    try:
+        values = model.evaluate(field, weights)[0]
+        return _distance(data, values), _sinogram_loss(data['rays'], values)[0]
+    finally:
+        model.close()
+
+
 def _baseline(state, config, window, backend):
-    state.update(reference_coords=state['coords'], reference_train=state['train'])
+    state.update(reference_coords=state['coords'], original=state['occupancy'],
+                 zero=state['field'], initial_ambiguity=state['ambiguity'])
     if not len(state['train']) and not len(state['validation']):
         state['status'] = 'no_matches'
         return
-    train = _score(state, state['train'], config, window, backend)
-    if train is None:
-        state['status'] = 'insufficient_data'
-        return
-    held = _score(state, state['validation'], config, window, backend)
-    if held is None:
-        state['status'] = 'no_holdout'
-        return
-    state.update(train_before=train[0], held_before=held[0], nr_samples=train[1],
-                 nr_reflections=train[2], nr_holdout=held[2], nr_validation=held[1])
+    for key, rows, reason in (('fixed', 'train', 'insufficient_data'),
+                              ('held_data', 'validation', 'no_holdout')):
+        data = _prepare(state, state[rows], config, window)
+        if data is None:
+            state['status'] = reason
+            return
+        data['rays'] = _rays(data)
+        del data['raw']
+        state[key] = data
+    train, held = state['fixed'], state['held_data']
+    before, shape = _scores(state, train, backend, state['zero'], state['original'])
+    validation, shape_held = _scores(state, held, backend, state['zero'], state['original'])
+    state.update(train_before=before, held_before=validation, previous=before,
+                 shape_train_before=shape, shape_held_before=shape_held, plateau=0,
+                 nr_samples=len(train['obs']), nr_reflections=len(train['hkle']),
+                 nr_holdout=len(held['hkle']), nr_validation=len(held['obs']))
 
 
-def _assess(state, config, window, backend):
-    # Reuse original sample owners and windows even after rematching the training frames.
-    fixed = dict(state, coords=state['reference_coords'])
-    train = _score(fixed, state['reference_train'], config, window, backend)[0]
-    held = _score(fixed, state['validation'], config, window, backend)[0]
+def _track(state, info, backend, strain_tol, occupancy_tol, relative_tol, plateau_strain_tol, patience):
+    """Rank candidates and test stability without consulting held-out intensities."""
+    candidate = info.get('candidate')
+    if candidate is not None:
+        w = candidate['occupancy']
+        if info['occupancy_change'] or 'shape_score' not in state:
+            if np.array_equal(w, state['original']):
+                state['shape_score'] = state['shape_train_before']
+            else:
+                state['shape_score'] = _scores(state, state['fixed'], backend, state['zero'], w)[1]
+        info['fixed_shape_train'] = state['shape_score']
+        if 'best_shape' not in state or state['shape_score'] < state['best_shape_score']:
+            state.update(best_shape_score=state['shape_score'], best_shape=info)
+    if not info.get('applied'):
+        state['status'] = info['status']
+        return
+    score = _scores(state, state['fixed'], backend, state['field'], state['occupancy'])[0]
+    change = abs(score-state['previous'])/max(abs(state['previous']), np.finfo(float).eps)
+    info.update(fixed_train=score, relative_change=change)
+    if not np.isfinite(score):
+        state['status'] = 'nonfinite_score'
+        return
+    state['previous'] = score
+    if score < state.get('best_score', np.inf):
+        state.update(best=info, best_score=score)
+    small = info['step_scale'] == 1. and info['occupancy_change'] < occupancy_tol
+    flat = (small and change <= relative_tol and info['strain_change'] <= plateau_strain_tol
+            and info['status'] in ('converged', 'iteration_limit'))
+    state['plateau'] = state['plateau']+1 if flat else 0
+    if small and info['status'] == 'converged' and info['strain_change'] < strain_tol:
+        state.update(stable=True, stop_reason='converged')
+    elif state['plateau'] >= patience:
+        state.update(stable=True, stop_reason='plateau')
+
+
+def _restore_best(state):
+    best = state.get('best')
+    if best is not None:
+        candidate = best['candidate']
+        if state['field'] is candidate['strain']:
+            return
+        state.update(field=candidate['strain'], occupancy=candidate['occupancy'],
+                     coefficients=candidate['coefficients'])
+        state['coords'] = _coordinates(state)
+
+
+def _shape_decision(state, step, backend):
+    """Validate occupancy alone against zero strain on the original rays."""
+    w = step['candidate']['occupancy']
+    train = step['fixed_shape_train']
+    if np.array_equal(w, state['original']):
+        held = state['shape_held_before']
+        status = 'unchanged'
+    else:
+        held = _scores(state, state['held_data'], backend, state['zero'], w)[1]
+        if not train < state['shape_train_before']:
+            status = 'training_not_improved'
+        elif not held < state['shape_held_before']:
+            status = 'validation_worse'
+        else:
+            status = 'ok'
+    return dict(shape_train_after=train, shape_held_after=held, shape_status=status,
+                shape_accepted=status == 'ok', shape_iteration=step['iteration'])
+
+
+def _assess(state, weights, window, backend):
+    """Check the exact shape/strain combination that would be published."""
+    if weights is state['occupancy'] and 'offsets' not in state:
+        train = state['best_score']
+    else:
+        train = _scores(state, state['fixed'], backend, state['field'], weights)[0]
+    held = _scores(state, state['held_data'], backend, state['field'], weights)[0]
+    # A good shape alone must not mask a degradation due to strain.
+    base_train, base_held = state['train_before'], state['held_before']
+    if not np.array_equal(weights, state['original']):
+        base_train = _scores(state, state['fixed'], backend, state['zero'], weights)[0]
+        base_held = _scores(state, state['held_data'], backend, state['zero'], weights)[0]
     shift = _shifts(state['coords'], state['reference_coords'])
     status = 'ok'
-    if not np.isfinite([train, held]).all() or train >= state['train_before']:
+    if not np.isfinite([train, held, base_train, base_held]).all() or train >= min(base_train, state['train_before']):
         status = 'training_not_improved'
-    elif held > state['held_before']:
+    elif held > min(base_held, state['held_before']):
         status = 'validation_worse'
-    elif np.any(shift >= window):
-        status = 'outside_window'
-    return dict(train_after=train, held_after=held, max_shift=shift, status=status)
+    return dict(train_after=train, held_after=held, max_shift=shift, status=status,
+                strain_train_reference=base_train, strain_held_reference=base_held,
+                outside_initial_window=bool(np.any(shift >= window)))
+
+
+def _report(state, window, backend):
+    stable = state.get('stable', False)
+    status = state['status']
+    if status == 'pending' and not stable:
+        status = 'iteration_limit'
+    info = dict(status=status, history=state['history'], converged=stable,
+                stop_reason=state.get('stop_reason') or status, shape_status='not_evaluated',
+                shape_accepted=False, indices_zyx=state['grain']['indices_zyx'],
+                U=state['grain']['U'], centre_mm=state['centre_mm'], radius_mm=state['radius_mm'],
+                initial_ambiguity=state['initial_ambiguity'])
+    for key in ('nr_samples', 'nr_reflections', 'nr_holdout', 'nr_validation', 'train_before',
+                'held_before', 'shape_train_before', 'shape_held_before'):
+        if key in state:
+            info[key] = state[key]
+    best = state.get('best')
+    # Select just one morphology before validation. If the field never settled,
+    # use the best independent training sinogram instead of the joint solution.
+    shape = best if stable else state.get('best_shape')
+    if shape is not None:
+        info.update(_shape_decision(state, shape, backend))
+        info['candidate'] = shape['candidate']
+    if best is not None:
+        info.update(best_iteration=best['iteration'], candidate=best['candidate'], stage='affine',
+                    best_fixed_train=state['best_score'])
+        weights = best['candidate']['occupancy']
+        if stable and not info['shape_accepted']:
+            weights = state['original']
+        affine = state.get('affine', state)
+        base = _assess(affine, weights, window, backend)
+        info.update(base)
+        if 'offsets' in state:
+            regional = _assess(state, weights, window, backend)
+            info.update(affine_score=base, subgrain_score=regional)
+            if (regional['status'] == 'ok' and regional['held_after'] <= base['held_after']
+                    and regional['train_after'] < base['train_after']):
+                info.update(regional)
+                info.update(stage='subgrain', candidate=state['history'][-1]['candidate'])
+            else:
+                state.clear()
+                state.update(affine)
+        if not stable:
+            info['status'] = status
+    info.update(strain_status=info['status'], strain_accepted=info['status'] == 'ok')
+    if info['shape_accepted']:
+        state['occupancy'] = shape['candidate']['occupancy']
+    else:
+        state['occupancy'] = state['original']
+    return info
+
+
+def _log_step(state, info):
+    summary = dict((key, value) for key, value in info.items() if key not in ('candidate', 'proposal'))
+    logging.info('Grain %s iteration %s: %s', state['gid'], info['iteration'], summary)
 
 
 def _output(DS, states, results, pairs):
@@ -482,11 +668,18 @@ def _output(DS, states, results, pairs):
     for state in states:
         gid = state['gid']
         report = results[gid]
-        if report['status'] != 'ok':
+        if not (report['shape_accepted'] or report['strain_accepted']):
             continue
         grain = state['grain']
-        inside = state['inside']
         w = state['occupancy']
+        report.update(occupancy=w, volume=float(w.sum()))
+        selected = grain['mask']
+        counts[selected] += w >= 0.5
+        labels[tuple(grain['indices_zyx'][w >= 0.5].T)] = gid
+        maximum[selected] = np.fmax(maximum[selected], w)
+        if not report['strain_accepted']:
+            continue
+        inside = state['inside']
         field = state['field']
         ub = np.matmul(profiles.inverse_stretch(field), grain['UB'])
         eps = profiles.tensors(field)
@@ -495,14 +688,8 @@ def _output(DS, states, results, pairs):
         out['UB'][mask] = ub[inside]
         out['UBI'][mask] = np.linalg.inv(ub[inside])
         out['B'][mask] = np.einsum('nji,njk->nik', grain['U'][inside], ub[inside])
-        selected = grain['mask']
-        counts[selected] += w >= 0.5
-        labels[tuple(grain['indices_zyx'][w >= 0.5].T)] = gid
-        maximum[selected] = np.fmax(maximum[selected], w)
-        report.update(indices_zyx=grain['indices_zyx'], U=grain['U'], UB=ub, occupancy=w,
-                      strain=field, coefficients=state['coefficients'], centre_mm=state['centre_mm'],
-                      radius_mm=state['radius_mm'], volume=float(w.sum()), subgrain_ids=state.get('subgrain_ids'),
-                      offsets=state.get('offsets'))
+        report.update(UB=ub, strain=field, coefficients=state['coefficients'],
+                      subgrain_ids=state.get('subgrain_ids'), offsets=state.get('offsets'))
     labels[counts != 1] = -1
     return dict(DS=out, grains=results, occupancy=maximum, overlap_count=counts, history=[],
                 tomo_labels=labels, held_hkls=pairs)
@@ -514,7 +701,9 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
                            holdout_every=4, max_outer=20, max_inner=8, halo=1, relaxation=0.25,
                            gradient_penalty=0.001, subgrain_size=None, subgrain_penalty=0.01,
                            strain_tol=1.e-6, occupancy_tol=0.01, max_condition=None,
-                           backend='cuda', fwd_peaks=None, geometry=None, verbose=1):
+                           backend='cuda', fwd_peaks=None, geometry=None, verbose=1,
+                           max_backtracks=8, relative_tol=1.e-4, plateau_strain_tol=5.e-5,
+                           patience=2, clean_holdout=False):
     """Alternate measured-ray backprojection and regularized strain refinement.
 
     Args:
@@ -544,9 +733,21 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
         geometry: Converted detector parameters. Supply with B0, fwd_peaks and
             frame_width for offline use.
         verbose: Log step diagnostics when positive.
+        max_backtracks: Maximum reductions of an oversized affine update.
+        relative_tol, plateau_strain_tol: Maximum absolute relative change of
+            fixed training error and maximum local strain change on a plateau.
+        patience: Consecutive full steps satisfying both plateau thresholds
+            and occupancy_tol. A reduced step always requires rematching.
+        clean_holdout: Exclude ambiguous validation pixels even for nearest
+            assignment. All initially held pixel IDs remain reserved.
     Returns:
         dict: DS updates strain matrices on original labels for accepted grains.
-            Original U and labels are shared. grains[gid] carries the continuous
+            Original U and labels are shared. Each report has independent
+            shape_accepted and strain_accepted flags. status refers to strain.
+            candidate and history contain diagnostic trials, including rejected
+            estimates. best_iteration is chosen on fixed training profiles.
+            Shape-only acceptance updates occupancy and tomo_labels, leaving
+            DS unchanged. For accepted strains, grains[gid] carries the continuous
             shape, indices, U and UB including the halo. Coefficient rows are
             centre, X and Y per radius in xx, yy, zz, xy, xz, yz order.
             tomo_labels reports only unique support at 0.5. NaN occupancy means
@@ -555,15 +756,18 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
     sig = strain._positive_vector(sigma, 4, 'sigma')
     window = strain._positive_vector(window, 3, 'window')
     for name, value, minimum in (('max_outer', max_outer, 1), ('max_inner', max_inner, 1),
+                                 ('max_backtracks', max_backtracks, 0), ('patience', patience, 1),
                                  ('halo', halo, 0), ('holdout_every', holdout_every, 2),
                                  ('subgrain_size', 2 if subgrain_size is None else subgrain_size, 2)):
         if not isinstance(value, (int, np.integer)) or value < minimum:
             raise ValueError('{} must be an integer >= {}'.format(name, minimum))
     if not 0 < max_strain < 1./3. or not 0 < relaxation <= 1. or window[1] > 180.:
         raise ValueError('Check max_strain, relaxation and omega window')
-    if not np.isfinite([y0, strain_tol, occupancy_tol, gradient_penalty, subgrain_penalty]).all():
+    if not np.isfinite([y0, strain_tol, occupancy_tol, relative_tol, plateau_strain_tol,
+                        gradient_penalty, subgrain_penalty]).all():
         raise ValueError('Nonfinite geometry or optimization setting')
-    if min(strain_tol, occupancy_tol, subgrain_penalty) <= 0 or gradient_penalty < 0:
+    if (min(strain_tol, occupancy_tol, subgrain_penalty) <= 0
+            or min(relative_tol, plateau_strain_tol, gradient_penalty) < 0):
         raise ValueError('Check stopping thresholds and regularization')
     if max_condition is not None and not max_condition >= 1:
         raise ValueError('max_condition must be >= 1')
@@ -605,15 +809,21 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
     for gid in ids:
         rows = peaks[peaks[:, 0] == gid]
         if not len(rows):
-            results[gid] = dict(status='no_events')
+            results[gid] = dict(status='no_events', strain_status='no_events', shape_status='no_events',
+                                strain_accepted=False, shape_accepted=False, history=[], converged=False,
+                                stop_reason='no_events')
             continue
         states.append(_grain(DS, gid, ids, B0, unit, halo, rows, geometry, y0_um, window))
     if not states:
         return _output(DS, states, results, np.empty((0, 3), dtype=int))
     pairs = _split(states, holdout_every)
-    reserved = _match(states, sparse_cuda_dict, window, sparse_dty_unit, assignment, None)
+    if verbose:
+        logging.info('Matching window (um, deg, pixel) %s, assignment %s, clean holdout %s',
+                     window, assignment, clean_holdout)
+    reserved = _match(states, sparse_cuda_dict, window, sparse_dty_unit, assignment, None, clean_holdout)
     for state in states:
         _baseline(state, config, window, backend)
+        del state['validation']
     history = []
     for iteration in range(max_outer):
         if not any(s['status'] == 'pending' and not s.get('stable') for s in states):
@@ -624,53 +834,40 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
             if state['status'] != 'pending' or state.get('stable'):
                 continue
             info = _iteration(state, config, window, backend, max_strain,
-                              gradient_penalty, max_inner, strain_tol, max_condition, relaxation)
+                              gradient_penalty, max_inner, strain_tol, max_condition, relaxation,
+                              max_backtracks)
+            info['iteration'] = iteration+1
             state['history'].append(info)
+            _track(state, info, backend, strain_tol, occupancy_tol, relative_tol, plateau_strain_tol, patience)
             if verbose:
-                logging.info('Grain %s iteration %s: %s', state['gid'], iteration+1, info)
-            if not info.get('applied'):
-                state['status'] = info['status']
-            elif (info['status'] == 'converged' and info['strain_change'] < strain_tol
-                  and info['occupancy_change'] < occupancy_tol):
-                state['stable'] = True
+                _log_step(state, info)
         support = np.zeros(np.shape(DS['labels']), dtype=np.int32)
         for state in states:
             support[state['grain']['mask']] += state['occupancy'] >= 0.5
         history.append(dict(iteration=iteration+1, overlap=int((support > 1).sum()),
                             volume=sum(float(s['occupancy'].sum()) for s in states)))
+    for state in states:
+        _restore_best(state)
     if subgrain_size is not None and any(s.get('stable') for s in states):
-        # Keep the final affine ownership for the nested subgrain comparison.
+        # Restore the ownership appropriate to the selected affine fields.
+        _match(states, sparse_cuda_dict, window, sparse_dty_unit, assignment, reserved, reopen=False)
         for state in states:
             if state.get('stable'):
                 state['affine'] = dict(state)
                 info = _iteration(state, config, window, backend, max_strain, subgrain_penalty,
-                                  max_inner, strain_tol, max_condition, relaxation, subgrain_size)
+                                  max_inner, strain_tol, max_condition, relaxation, 0, subgrain_size)
+                info['iteration'] = len(history)+1
                 state['history'].append(info)
                 if verbose:
-                    logging.info('Grain %s subgrain: %s', state['gid'], info)
+                    _log_step(state, info)
     for state in states:
         gid = state['gid']
-        info = dict(status=state['status'], history=state['history'], converged=state.get('stable', False))
-        for key in ('nr_samples', 'nr_reflections', 'nr_holdout', 'nr_validation', 'train_before', 'held_before'):
-            if key in state:
-                info[key] = state[key]
-        if state['status'] == 'pending':
-            info.update(_assess(state, config, window, backend))
-            if 'offsets' in state:
-                affine = state['affine']
-                base = _assess(affine, config, window, backend)
-                info['affine_score'] = base
-                if (info['status'] != 'ok' or info['held_after'] > base['held_after']
-                        or info['train_after'] >= base['train_after']):
-                    state.clear()
-                    state.update(affine)
-                    info.update(base)
-            info['stage'] = 'subgrain' if 'offsets' in state else 'affine'
-            if not info['converged']:
-                info['status'] = 'iteration_limit'
+        info = _report(state, window, backend)
         results[gid] = info
         if verbose:
-            logging.info('Grain %s: %s', gid, info['status'])
+            logging.info('Grain %s shape %s, strain %s, stop %s, best iteration %s',
+                         gid, info['shape_status'], info['strain_status'], info['stop_reason'],
+                         info.get('best_iteration'))
     result = _output(DS, states, results, pairs)
     result['history'] = history
     return result
