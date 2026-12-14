@@ -3891,12 +3891,18 @@ date""".format(
                       dmins = self.dmins, phase_id = self.phase_id, minComp = self.minComp, **self.args)
 
 
+def _recon_peakfile(cuda_peakfile, prefiltered):
+    if cuda_peakfile is not None:
+        return cuda_peakfile
+    return 'sparse_cuda_filter.h5' if prefiltered else 'sparse_cuda.h5'
+
+
 def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_strong_frac = 0.99, cf_strong_dstol = 0.004, tol_comps = [0.9, 0.8, 0.7],
                 tol_angles = [0.25, 0.5, 1.0, 1.5], DS = None, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None,
                 y0 = 0, is_um_by_default = True, tol_pixel = 0.5, SF_normalized = None,
                 ds_tol = 0.005, thres_int = None, thres_comp_frac = 0.2, OR = None, chunk_size_for_recon = 512, minComp = 0.7, intensity_drop_off = 0.99, Nr_to_select = 500, merge_flag = False, min_misori = 3.0,
-                OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5',
-                f2scan = False, prefiltered = False, twin_recon = False, max_points_per_iter = 200, plot_flag = False, niter_for_last_run = 1, verbose=0):
+                OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None, cuda_peakfile = None,
+                f2scan = False, prefiltered = True, twin_recon = False, max_points_per_iter = 200, plot_flag = False, niter_for_last_run = 1, verbose=0):
     """
     Iteratively testing top G-vector matched orientations by computing completeness for their local sampled orientations
     Loop over completeness thresholds, then angular tolerances, in the supplied order
@@ -3938,7 +3944,10 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         max_grid_dim (int): maximum grid dimension 0, e.g. Maximum grid dimensions: 2147483647, 65535, 65535 for 48 GB A40 GPU
         chunk_size (int): chunk size for reading sparse pixels file
         sparse_cuda_dict (dict): sparse cuda peaks dictionary containing rows, cols, intensities, nnzs, nnzs_sum, dty_indices, dtys, rots, nr_rot_per_dty
-        cuda_peakfile (str): cuda peaks filename excluding the analysis path
+        cuda_peakfile (str): defaults to sparse_cuda_filter.h5 with prefiltered=True,
+            sparse_cuda.h5 otherwise. An explicit filename takes precedence.
+        prefiltered (bool): reuse matching filtered pixels or filter and cache them.
+            False forces filtering. Supplying sparse_cuda_dict bypasses file loading.
         f2scan (bool): data collected by f2scan macro or not
         twin_recon (bool): consider the hkls_weight or not
         max_points_per_iter (int): maximum number of seed points allowed for each iteration
@@ -4020,7 +4029,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         
     # read sparse file and convert to cuda-compatible peaks
     if sparse_cuda_dict is None:
-        # sparse_cuda_dict = cuda_sparse_pixel.auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, verbose=verbose)
+        cuda_peakfile = _recon_peakfile(cuda_peakfile, prefiltered)
         sparse_cuda_dict = cuda_sparse_pixel.auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=dsmin, dsmax=dsmax, ds_tol=ds_tol, thres_int=thres_int, y0=y0,
                                                      is_um_by_default=is_um_by_default, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size,
                                                      f2scan=f2scan, prefiltered=prefiltered, verbose=verbose)
@@ -4247,7 +4256,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
                             y0 = y0, is_um_by_default = is_um_by_default, tol_pixel = tol_pixel, OR = OR_rest, dmin = dmin, minComp = minComp, chunk_size_for_recon = chunk_size_for_recon, max_points_per_iter = max_points_per_iter, hkls_sf = hkls_sf,
                             intensity_drop_off = intensity_drop_off, Nr_to_select = Nr_to_select, merge_flag = merge_flag, min_misori = min_misori, OR_nr = OR_nr, OR_gridsize = OR_gridsize,
                             max_grid_dim = max_grid_dim, chunk_size = chunk_size, sparse_cuda_dict = sparse_cuda_dict, cuda_peakfile = cuda_peakfile, f2scan = f2scan, twin_recon = twin_recon,
-                            plot_flag = plot_flag, verbose=verbose, regional_tile_size=None)
+                            prefiltered=prefiltered, ds_tol=ds_tol, plot_flag = plot_flag, verbose=verbose, regional_tile_size=None)
             end = time.perf_counter()
             try:
                 outname = os.path.join(ds.analysispath, 'DS_tempG_{}.h5'.format(phase_str))
@@ -4372,6 +4381,7 @@ class run_fwd_recon_G:
         self.cpu_memory = cpu_memory
         self.script_name = script_name
         # get other optional input arguments
+        prefiltered = kwargs.get("prefiltered", True)
         self.args = {
         "cf_strong": kwargs.get("cf_strong", None),
         "DS": kwargs.get("DS", None),                                       # DS (dict): dictionary grain map, contain 'U', 'B', 'labels', 'completeness', 'intensity'
@@ -4393,8 +4403,8 @@ class run_fwd_recon_G:
         "OR_gridsize": kwargs.get("OR_gridsize", 0.002),                    # OR_gridsize (float): gridsize input for ori_local_sampling, 0.002 by default
         "max_grid_dim": kwargs.get("max_grid_dim", 2e9),                    # max_grid_dim (int): maximum grid dimension 0, e.g. Maximum grid dimensions: 2147483647, 65535, 65535 for 48 GB A40 GPU
         "chunk_size": kwargs.get("chunk_size", 50),                         # chunk_size (int): chunk size for reading sparse pixels file
-        "cuda_peakfile": kwargs.get("cuda_peakfile", "sparse_cuda.h5"),     # cuda_peakfile (str): cuda peaks filename excluding the analysis path
-        "prefiltered": kwargs.get("prefiltered", False),                    # prefiltered (bool): cuda_peakfile already holds filtered pixels, skip gxyz
+        "cuda_peakfile": _recon_peakfile(kwargs.get("cuda_peakfile"), prefiltered),
+        "prefiltered": prefiltered,
         "f2scan": kwargs.get("f2scan", False),                              # f2scan (bool): data collected by f2scan macro or not
         "twin_recon": kwargs.get("twin_recon", False),                      # twin_recon (bool): consider the hkls_weight or not  
         "plot_flag": kwargs.get("plot_flag", False),                        # plot_flag (bool): flag to plot the DS grain map
@@ -4497,7 +4507,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                       rings_for_gen = [0, 1, 2, 3], rings_for_scoring = [0, 1, 2, 3, 4, 5], DS = None, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None,
                       y0 = 0, is_um_by_default = True, tol_pixel = 0.5, SF_normalized = None, ds_tol = 0.005, thres_int = None, thres_comp_frac = 0.2, OR = None, chunk_size_for_recon = 512, minComp = 0.7,
                       intensity_drop_off = 0.99, Nr_to_select = 500, merge_flag = False, min_misori = 3.0, OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50,
-                      sparse_cuda_dict = None, cuda_peakfile = 'sparse_cuda.h5', f2scan = False, prefiltered = False, twin_recon = False, max_points_per_iter = 200, plot_flag = False, niter_for_last_run = 1, verbose=0):
+                      sparse_cuda_dict = None, cuda_peakfile = None, f2scan = False, prefiltered = True, twin_recon = False, max_points_per_iter = 200, plot_flag = False, niter_for_last_run = 1, verbose=0):
     """
     Generate orientation candidates based on ImageD11.indexing.indexer_from_colfile
     Then computing completeness for their local sampled orientations
@@ -4544,7 +4554,10 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         max_grid_dim (int): maximum grid dimension 0, e.g. Maximum grid dimensions: 2147483647, 65535, 65535 for 48 GB A40 GPU
         chunk_size (int): chunk size for reading sparse pixels file
         sparse_cuda_dict (dict): sparse cuda peaks dictionary containing rows, cols, intensities, nnzs, nnzs_sum, dty_indices, dtys, rots, nr_rot_per_dty
-        cuda_peakfile (str): cuda peaks filename excluding the analysis path
+        cuda_peakfile (str): defaults to sparse_cuda_filter.h5 with prefiltered=True,
+            sparse_cuda.h5 otherwise. An explicit filename takes precedence.
+        prefiltered (bool): reuse matching filtered pixels or filter and cache them.
+            False forces filtering. Supplying sparse_cuda_dict bypasses file loading.
         f2scan (bool): data collected by f2scan macro or not
         twin_recon (bool): consider the hkls_weight or not
         max_points_per_iter (int): maximum parent candidates per tolerance combination; also limits seed points in final runs
@@ -4635,7 +4648,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         
     # read sparse file and convert to cuda-compatible peaks
     if sparse_cuda_dict is None:
-        # sparse_cuda_dict = cuda_sparse_pixel.auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, verbose=verbose)
+        cuda_peakfile = _recon_peakfile(cuda_peakfile, prefiltered)
         sparse_cuda_dict = cuda_sparse_pixel.auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=dsmin, dsmax=dsmax, ds_tol=ds_tol, thres_int=thres_int, y0=y0,
                                                      is_um_by_default=is_um_by_default, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size,
                                                      f2scan=f2scan, prefiltered=prefiltered, verbose=verbose)
@@ -4857,7 +4870,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                             y0 = y0, is_um_by_default = is_um_by_default, tol_pixel = tol_pixel, OR = OR_rest, dmin = dmin, minComp = minComp, chunk_size_for_recon = chunk_size_for_recon, max_points_per_iter = max_points_per_iter, hkls_sf = hkls_sf,
                             intensity_drop_off = intensity_drop_off, Nr_to_select = Nr_to_select, merge_flag = merge_flag, min_misori = min_misori, OR_nr = OR_nr, OR_gridsize = OR_gridsize,
                             max_grid_dim = max_grid_dim, chunk_size = chunk_size, sparse_cuda_dict = sparse_cuda_dict, cuda_peakfile = cuda_peakfile, f2scan=f2scan, twin_recon = twin_recon,
-                            plot_flag = plot_flag, verbose=verbose, regional_tile_size=None)
+                            prefiltered=prefiltered, ds_tol=ds_tol, plot_flag = plot_flag, verbose=verbose, regional_tile_size=None)
             end = time.perf_counter()
             try:
                 outname = os.path.join(ds.analysispath, 'DS_tempI_{}.h5'.format(phase_str))
@@ -4984,6 +4997,7 @@ class run_fwd_recon_indexer:
         self.cpu_memory = cpu_memory
         self.script_name = script_name
         # get other optional input arguments
+        prefiltered = kwargs.get("prefiltered", True)
         self.args = {
         "cf_strong": kwargs.get("cf_strong", None),
         "DS": kwargs.get("DS", None),                                       # DS (dict): dictionary grain map, contain 'U', 'B', 'labels', 'completeness', 'intensity'
@@ -5005,8 +5019,8 @@ class run_fwd_recon_indexer:
         "OR_gridsize": kwargs.get("OR_gridsize", 0.002),                    # OR_gridsize (float): gridsize input for ori_local_sampling, 0.002 by default
         "max_grid_dim": kwargs.get("max_grid_dim", 2e9),                    # max_grid_dim (int): maximum grid dimension 0, e.g. Maximum grid dimensions: 2147483647, 65535, 65535 for 48 GB A40 GPU
         "chunk_size": kwargs.get("chunk_size", 50),                         # chunk_size (int): chunk size for reading sparse pixels file
-        "cuda_peakfile": kwargs.get("cuda_peakfile", "sparse_cuda.h5"),     # cuda_peakfile (str): cuda peaks filename excluding the analysis path
-        "prefiltered": kwargs.get("prefiltered", False),                    # prefiltered (bool): cuda_peakfile already holds filtered pixels, skip gxyz
+        "cuda_peakfile": _recon_peakfile(kwargs.get("cuda_peakfile"), prefiltered),
+        "prefiltered": prefiltered,
         "f2scan": kwargs.get("f2scan", False),                              # f2scan (bool): data collected by f2scan macro or not
         "twin_recon": kwargs.get("twin_recon", False),                      # twin_recon (bool): consider the hkls_weight or not
         "plot_flag": kwargs.get("plot_flag", False),                        # plot_flag (bool): flag to plot the DS grain map
@@ -5116,7 +5130,7 @@ if __name__ == "__main__":
     # normally herewith essential inputs
     parser.add_argument('--directory', '-d', default=os.getcwd(), help='Processing directory containing dataset file ')
     parser.add_argument('--phase_str', '-p', default=None, help='Phase string defined in the grain map ')
-    parser.add_argument('--ds_min', 'dmi', default=None, help='Minimum ds value to consider in the calculation')
+    parser.add_argument('--ds_min', '-dmi', default=None, help='Minimum ds value to consider in the calculation')
     parser.add_argument('--ds_max','-dm', default=None, help='Maximum ds value to consider in the calculation ')
     parser.add_argument('--y0', '-y', default=0.0, help='y0 value ')
     parser.add_argument('--is_um_by_default', '-um', default=1, help='is_um_by_default flag ')
@@ -5159,12 +5173,15 @@ if __name__ == "__main__":
     parser.add_argument('--int_factor', default=100.0, help='Intensity factor for computing the intensity ')
     parser.add_argument('--max_grid_dim', default=2e9, help='Maximum grid dimension 0 limited by the GPU card ')
     parser.add_argument('--chunk_size', default=50, help='Chunk size for reading sparse peaks ')
-    parser.add_argument('--cuda_peakfile', default='sparse_cuda.h5', help='cuda peaks filename excluding the analysis path ')
+    parser.add_argument('--cuda_peakfile', help='Sparse CUDA file relative to the analysis path')
+    parser.add_argument('--prefiltered', type=int, choices=(0, 1), help='Reuse filtered pixels (default 1 for G, 0 for fwd_recon)')
     parser.add_argument('--plot_flag', default=0, help='Plot flag ')
     parser.add_argument('--verbose', '-v', default=0, help='Verbose level ')
 
     # Parse the command-line arguments
     args = parser.parse_args()
+    prefiltered = int(args.method) == 0 if args.prefiltered is None else bool(args.prefiltered)
+    cuda_peakfile = _recon_peakfile(args.cuda_peakfile, prefiltered)
     if args.verbose >= 0:
         print("Got input arguments: {}".format(args))
     try:
@@ -5225,7 +5242,7 @@ if __name__ == "__main__":
                                thres_comp_frac = float(args.thres_comp_frac), OR = None, minComp = float(args.minComp), chunk_size_for_recon = int(args.chunk_size_for_recon),
                                intensity_drop_off = float(args.intensity_drop_off), Nr_to_select = int(args.Nr_to_select), min_misori = float(args.min_misori), OR_nr = int(args.OR_nr),
                                OR_gridsize = float(args.OR_gridsize), max_grid_dim = float(args.max_grid_dim), chunk_size = int(args.chunk_size),
-                               cuda_peakfile = str(args.cuda_peakfile), plot_flag = bool(args.plot_flag), verbose=int(args.verbose))
+                               cuda_peakfile=cuda_peakfile, prefiltered=prefiltered, plot_flag = bool(args.plot_flag), verbose=int(args.verbose))
             elif int(args.method) == 1:
                 print("Generate a list of dmins: {}".format(dmins))
                 print("I will run fwd_recon ...")
@@ -5234,7 +5251,7 @@ if __name__ == "__main__":
                                minComp = float(args.minComp), TrustComp = float(args.TrustComp), chunk_size_for_recon = int(args.chunk_size_for_recon), max_points_per_iter = int(args.max_points_per_iter),
                                intensity_drop_off = float(args.intensity_drop_off), Nr_to_select = int(args.Nr_to_select), min_misori = float(args.min_misori),
                                OR_nr = int(args.OR_nr), OR_gridsize = float(args.OR_gridsize), max_grid_dim = float(args.max_grid_dim), chunk_size = int(args.chunk_size),
-                               cuda_peakfile = str(args.cuda_peakfile), plot_flag = bool(args.plot_flag), verbose=int(args.verbose),
+                               cuda_peakfile=cuda_peakfile, prefiltered=prefiltered, plot_flag = bool(args.plot_flag), verbose=int(args.verbose),
                                regional_tile_size=args.regional_tile_size)
             else:
                 raise ValueError("--method option must be 0 for fwd_recon_G or 1 for fwd_recon")
