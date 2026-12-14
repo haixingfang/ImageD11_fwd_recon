@@ -1,0 +1,241 @@
+"""PyCUDA implementation of strain_profiles, using double precision throughout."""
+from __future__ import division
+
+import numpy as np
+
+from ImageD11.forward_model.strain_profiles import fragments
+
+__author__ = 'Haixing Fang'
+__email__ = 'haixingfang868@gmail.com'
+
+
+_SOURCE = r"""
+#ifndef __CUDACC_RTC__
+#include <math.h>
+#endif
+
+__device__ double dot3(const double *a, const double *b) {
+    return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+}
+
+__device__ double column(const double *a, const double *b) {
+    return a[0]*b[0]+a[3]*b[1]+a[6]*b[2];
+}
+
+__device__ double wrap(double x) {
+    return x-360.*floor((x+180.)/360.);
+}
+
+__global__ void project(int count, const double *events, const int *ids,
+                        const double *inv, const double *p, double *coords,
+                        double *jac, int derivative, int *error) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count) return;
+    const double *e=events+10LL*i, *a=inv+9LL*ids[i], *det=p+9;
+    double g[3], q[3];
+    for(int j=0;j<3;j++) g[j]=dot3(a+3*j,e);
+    for(int j=0;j<3;j++) q[j]=dot3(p+3*j,g);
+    double lambda=p[18], target=-0.5*lambda*dot3(q,q), radius=hypot(q[0],q[1]);
+    if(fabs(target)>=radius) {atomicExch(error,1); return;}
+    double rad=57.29577951308232;
+    double angle=e[8]*acos(target/radius)-atan2(q[1],q[0]);
+    angle=e[9]+wrap((angle-e[9])*rad)/rad;
+    double c=cos(angle), s=sin(angle), trans=s*q[0]+c*q[1];
+    double shift=-e[6]*s-e[7]*c;
+    double ray[3]={1.+lambda*target,lambda*trans,lambda*q[2]};
+    double hit[3]={e[3]*c-e[4]*s-p[19],e[3]*s+e[4]*c+shift-p[20],e[5]-p[21]};
+    double denom=column(det,ray);
+    if(fabs(denom)<1.e-10) {atomicExch(error,1); return;}
+    double dist=-column(det,hit)/denom;
+    if(dist<=0.) {atomicExch(error,1); return;}
+    for(int j=0;j<3;j++) hit[j]+=dist*ray[j];
+    double *out=coords+4LL*i;
+    out[0]=p[26]+1000.*shift;
+    out[1]=angle*rad;
+    out[2]=p[22]+p[24]*column(det+1,hit);
+    out[3]=p[23]+p[25]*column(det+2,hit);
+    if(!derivative) return;
+    const int ii[6]={0,1,2,0,0,1}, jj[6]={0,1,2,1,2,2};
+    for(int k=0;k<6;k++) {
+        int l=ii[k], m=jj[k];
+        double dg[3], dq[3];
+        for(int j=0;j<3;j++)
+            dg[j]=-a[3*j+l]*g[m]-(l==m ? 0. : a[3*j+m]*g[l]);
+        for(int j=0;j<3;j++) dq[j]=dot3(p+3*j,dg);
+        double dt=-lambda*dot3(q,dq), da=(c*dq[0]-s*dq[1]-dt)/trans;
+        double dm=(-e[6]*c+e[7]*s)*da;
+        double d[3]={dist*lambda*dt-(e[3]*s+e[4]*c)*da,
+                     dist*lambda*(s*dq[0]+c*dq[1]+target*da)+(e[3]*c-e[4]*s)*da+dm,
+                     dist*lambda*dq[2]};
+        double factor=column(det,d)/denom;
+        for(int j=0;j<3;j++) d[j]-=factor*ray[j];
+        double *grad=jac+24LL*i+k;
+        grad[0]=1000.*dm;
+        grad[6]=rad*da;
+        grad[12]=p[24]*column(det+1,d);
+        grad[18]=p[25]*column(det+2,d);
+    }
+}
+
+__global__ void profiles(int start, int n, int terms, int adjoint,
+                         const double *obs, const int *limits, const double *initial,
+                         const double *coords, const double *jac, const int *ids,
+                         const double *basis, const double *occupancy, const double *p,
+                         const double *measured, double *values, double *gradient,
+                         double *matrix) {
+    int row=blockIdx.x*blockDim.x+threadIdx.x;
+    if(row>=n) return;
+    int i=start+row;
+    const double *o=obs+4LL*i;
+    double value=0.;
+    if(terms) {
+        matrix[row]=1.;
+        matrix[n+row]=measured[i];
+        for(int k=0;k<terms*6;k++) matrix[(k+3)*n+row]=0.;
+    }
+    for(int j=limits[2*i];j<limits[2*i+1];j++) {
+        const double *u=initial+4LL*j, *a=coords+4LL*j;
+        if(fabs(wrap(u[1]-o[1]))>p[4]) continue;
+        double dy=u[2]-o[2], dz=u[3]-o[3];
+        if(dy*dy+dz*dz>p[5]*p[5]) continue;
+        int v=ids[j];
+        double t=(o[0]-a[0])/p[0], w=wrap(o[1]-a[1]);
+        double f=(o[2]-a[2])/p[2], s=(o[3]-a[3])/p[3];
+        double beam=exp(-0.5*(t*t+f*f+s*s)), rock, slope;
+        if(p[6]==0.) {
+            rock=exp(-0.5*w*w/(p[1]*p[1]));
+            slope=rock*w/(p[1]*p[1]);
+        } else {
+            double lo=(w-p[6]/2.)/p[1], hi=(w+p[6]/2.)/p[1];
+            rock=0.5*(erf(hi/sqrt(2.))-erf(lo/sqrt(2.)));
+            slope=(exp(-0.5*lo*lo)-exp(-0.5*hi*hi))/(2.5066282746310005*p[1]);
+        }
+        if(adjoint) {
+            atomicAdd(gradient+v,values[i]*beam*rock);
+            continue;
+        }
+        double amp=occupancy[v]*beam;
+        value+=amp*rock;
+        if(terms) {
+            for(int k=0;k<6;k++) {
+                const double *d=jac+24LL*j+k;
+                double local=amp*(rock*(t/p[0]*d[0]+f/p[2]*d[12]+s/p[3]*d[18])+slope*d[6]);
+                for(int m=0;m<terms;m++) {
+                    double b=basis[v*terms+m];
+                    if(b!=0.) matrix[(3+6*m+k)*n+row]+=local*b;
+                }
+            }
+        }
+    }
+    if(!adjoint) values[i]=value;
+    if(terms) matrix[2*n+row]=value;
+}
+
+// One block per reflection fragment and pair of columns.
+__global__ void gram(int n, int dim, const double *matrix, const int *ranges, double *out) {
+    int a=blockIdx.x%dim, b=blockIdx.x/dim, k=blockIdx.y, t=threadIdx.x;
+    if(a>b) return;
+    __shared__ double tmp[128];
+    double sum=0.;
+    for(int i=ranges[2*k]+t;i<ranges[2*k+1];i+=128)
+        sum+=matrix[a*n+i]*matrix[b*n+i];
+    tmp[t]=sum;
+    __syncthreads();
+    for(int step=64;step>0;step/=2) {
+        if(t<step) tmp[t]+=tmp[t+step];
+        __syncthreads();
+    }
+    if(t==0) {
+        out[(k*dim+a)*dim+b]=tmp[0];
+        out[(k*dim+b)*dim+a]=tmp[0];
+    }
+}
+"""
+
+
+class DeviceProfiles(object):
+    """Own one grain's event, observation and bounded Jacobian work buffers."""
+
+    def __init__(self, data, basis):
+        try:
+            import pycuda.driver as cuda
+            import pycuda.autoinit
+            from pycuda.compiler import SourceModule
+        except ImportError:
+            raise RuntimeError("backend='cuda' requires PyCUDA and a CUDA device")
+        if cuda.Context.get_device().compute_capability() < (6, 0):
+            raise RuntimeError('Double precision occupancy accumulation requires compute capability >= 6.0')
+        self.cuda = cuda
+        self.module = SourceModule(_SOURCE)
+        self.project = self.module.get_function('project')
+        self.profile = self.module.get_function('profiles')
+        self.gram = self.module.get_function('gram')
+        self.cuts = data['cuts']
+        self.ne, self.no = len(data['ids']), len(data['obs'])
+        self.terms = basis.shape[1]
+        self.dim = self.terms*6 + 3
+        self.buffers = {}
+        # Coordinates and six derivatives stay resident. Tile the much wider
+        # per-pixel Jacobian and its small reflection Gram matrices.
+        free = int(cuda.mem_get_info()[0]*0.8)
+        arrays = dict((k, data[k]) for k in ('events', 'ids', 'geom', 'obs', 'initial',
+                                              'limits', 'config', 'measured'))
+        arrays['basis'] = basis
+        sizes = dict(coords=4*self.ne, jac=24*self.ne, values=self.no, inv=9*len(basis),
+                     occupancy=len(basis), gradient=len(basis), error=1)
+        available = free - sum(a.nbytes for a in arrays.values()) - 8*sum(sizes.values())
+        self.tile = min(self.no, 131072, available//(16*self.dim))
+        self.groups = min(len(self.cuts)-1, 256, available//(16*(self.dim**2+1)))
+        if self.tile < 1 or self.groups < 1:
+            raise MemoryError('Insufficient free GPU memory for this grain and its profile derivatives')
+        sizes.update(matrix=self.tile*self.dim, ranges=self.groups, gram=self.groups*self.dim**2)
+        try:
+            for key, a in arrays.items():
+                dtype = np.int32 if key in ('ids', 'limits') else np.float64
+                self.buffers[key] = cuda.to_device(np.ascontiguousarray(a, dtype=dtype))
+            for key, n in sizes.items():
+                self.buffers[key] = cuda.mem_alloc(int(n)*8)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        for allocation in self.buffers.values():
+            allocation.free()
+        self.buffers.clear()
+
+    def evaluate(self, inverse, occupancy, derivative, residual):
+        b, cuda = self.buffers, self.cuda
+        cuda.memcpy_htod(b['inv'], np.ascontiguousarray(inverse, dtype=float))
+        cuda.memcpy_htod(b['occupancy'], np.ascontiguousarray(occupancy, dtype=float))
+        cuda.memset_d32(b['error'], 0, 1)
+        self.project(np.int32(self.ne), b['events'], b['ids'], b['inv'], b['geom'],
+                     b['coords'], b['jac'], np.int32(derivative), b['error'],
+                     block=(128, 1, 1), grid=((self.ne+127)//128, 1))
+        if cuda.from_device(b['error'], (1,), np.int32)[0]:
+            raise ValueError('Invalid diffraction projection on GPU')
+        if residual is not None:
+            cuda.memcpy_htod(b['values'], np.ascontiguousarray(residual, dtype=float))
+            cuda.memset_d32(b['gradient'], 0, 2*len(occupancy))
+        moments = None
+        if derivative:
+            moments = np.zeros((len(self.cuts)-1, self.dim, self.dim))
+        for start in range(0, self.no, self.tile):
+            n = min(self.no-start, self.tile)
+            self.profile(np.int32(start), np.int32(n), np.int32(self.terms if derivative else 0),
+                         np.int32(residual is not None), b['obs'], b['limits'], b['initial'],
+                         b['coords'], b['jac'], b['ids'], b['basis'], b['occupancy'], b['config'],
+                         b['measured'], b['values'], b['gradient'], b['matrix'],
+                         block=(128, 1, 1), grid=((n+127)//128, 1))
+            if derivative:
+                pieces = list(fragments(self.cuts, start, start+n))
+                for j in range(0, len(pieces), self.groups):
+                    batch = np.asarray(pieces[j:j+self.groups], dtype=np.int32)
+                    cuda.memcpy_htod(b['ranges'], np.ascontiguousarray(batch[:, 1:]))
+                    self.gram(np.int32(n), np.int32(self.dim), b['matrix'], b['ranges'], b['gram'],
+                              block=(128, 1, 1), grid=(self.dim**2, len(batch)))
+                    moments[batch[:, 0]] += cuda.from_device(
+                        b['gram'], (len(batch), self.dim, self.dim), np.float64)
+        if residual is not None:
+            return cuda.from_device(b['gradient'], (len(occupancy),), np.float64)
+        return cuda.from_device(b['values'], (self.no,), np.float64), moments
