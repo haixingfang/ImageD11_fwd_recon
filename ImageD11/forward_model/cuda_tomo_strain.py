@@ -2,6 +2,7 @@
 from __future__ import division
 
 import logging
+import os
 
 import numpy as np
 from scipy import ndimage
@@ -10,6 +11,7 @@ from ImageD11.forward_model import cuda_forward_strain as strain
 from ImageD11.forward_model import cuda_sparse_tomo as tomo
 from ImageD11.forward_model import cuda_tomo_refinement as morphology
 from ImageD11.forward_model import strain_profiles as profiles
+from ImageD11.forward_model.tomo_strain_job import run_tomo_strain, read_tomo_strain_result
 
 __author__ = 'Haixing Fang'
 __email__ = 'haixingfang868@gmail.com'
@@ -657,7 +659,7 @@ def _log_step(state, info):
     logging.info('Grain %s iteration %s: %s', state['gid'], info['iteration'], summary)
 
 
-def _output(DS, states, results, pairs):
+def _output(DS, states, results, pairs, provisional=False):
     shape = np.shape(DS['labels'])
     out = dict(DS)
     for key in ('B', 'UB', 'UBI', 'eps_sample'):
@@ -668,22 +670,24 @@ def _output(DS, states, results, pairs):
     for state in states:
         gid = state['gid']
         report = results[gid]
-        if not (report['shape_accepted'] or report['strain_accepted']):
+        use_shape = report['include_shape'] if provisional else report['shape_accepted']
+        use_strain = report['include_strain'] if provisional else report['strain_accepted']
+        if not (use_shape or use_strain):
             continue
         grain = state['grain']
         w = state['occupancy']
         report.update(occupancy=w, volume=float(w.sum()))
-        selected = grain['mask']
+        selected = tuple(grain['indices_zyx'].T)
         counts[selected] += w >= 0.5
         labels[tuple(grain['indices_zyx'][w >= 0.5].T)] = gid
         maximum[selected] = np.fmax(maximum[selected], w)
-        if not report['strain_accepted']:
+        if not use_strain:
             continue
         inside = state['inside']
         field = state['field']
         ub = np.matmul(profiles.inverse_stretch(field), grain['UB'])
         eps = profiles.tensors(field)
-        mask = DS['labels'] == gid
+        mask = tuple(grain['indices_zyx'][inside].T)
         out['eps_sample'][mask] = eps[inside]
         out['UB'][mask] = ub[inside]
         out['UBI'][mask] = np.linalg.inv(ub[inside])
@@ -695,6 +699,88 @@ def _output(DS, states, results, pairs):
                 tomo_labels=labels, held_hkls=pairs)
 
 
+def _iteration_map(DS, states):
+    """Use the latest applied fields, without ranking trials or opening the holdout."""
+    reports = {}
+    for state in states:
+        applied = any(h.get('applied') for h in state['history'])
+        reports[state['gid']] = dict(include_shape=applied, include_strain=applied)
+    return _output(DS, states, reports, None, provisional=True)
+
+
+def _save_tmap(filename, result, phase_str, cell, B0, iteration, stage, keep_iterations):
+    """Publish a complete TensorMap only after the HDF5 file has closed."""
+    import h5py
+    import shutil
+    import tempfile
+    from ImageD11.sinograms.tensor_map import TensorMap
+
+    ds = result['DS']
+    labels = ds['labels']
+    # Cached cell metrics, strain and stress from an input TensorMap can be stale.
+    keys = ('labels', 'mask', 'phase_ids', 'U', 'B', 'UB', 'UBI', 'eps_sample',
+            'ipf_x', 'ipf_y', 'ipf_z', 'euler', 'Rod', 'completeness', 'intensity', 'nuniq', 'npks')
+    maps = dict((k, ds[k]) for k in keys if k in ds and np.shape(ds[k])[:3] == labels.shape)
+    maps['mask'] = strain._mask_3d(ds['mask'], 'mask')
+    if 'phase_ids' not in maps:
+        maps['phase_ids'] = np.where(labels >= 0, 0, -1).astype(np.int32)
+    for key in ('occupancy', 'tomo_labels', 'overlap_count'):
+        maps[key] = result[key]
+    final = stage == 'final'
+    for kind in ('shape', 'strain'):
+        flag = kind + '_accepted' if final else 'include_' + kind
+        ids = [gid for gid, report in result['grains'].items() if report[flag]]
+        maps[kind + '_updated'] = np.isin(labels, ids)
+
+    # DS inputs can lack UB and UBI on unselected or unrefined grains.
+    missing = (labels >= 0) & ~np.isfinite(maps['UB']).all(axis=(-1, -2))
+    if missing.any():
+        maps['UB'] = maps['UB'].copy()
+        maps['UB'][missing] = np.matmul(ds['U'][missing], ds['B'][missing])
+    missing = (labels >= 0) & ~np.isfinite(maps['UBI']).all(axis=(-1, -2))
+    if missing.any():
+        ub = maps['UB'][missing]
+        valid = np.isfinite(ub).all(axis=(-1, -2)) & (np.linalg.det(ub) != 0.)
+        maps['UBI'] = maps['UBI'].copy()
+        maps['UBI'][tuple(np.argwhere(missing)[valid].T)] = np.linalg.inv(ub[valid])
+
+    selected = np.isin(labels, list(result['grains']))
+    phases = {}
+    if cell is not None:
+        for pid in np.unique(maps['phase_ids'][selected]):
+            if pid >= 0:
+                phases[int(pid)] = cell
+    unit = ds.get('voxel_size_unit', 'um')
+    if isinstance(unit, bytes):
+        unit = unit.decode('ascii')
+    steps = np.broadcast_to(np.asarray(ds['voxel_size']).ravel(), (3,))*strain._unit_to_mm(unit)*1000.
+    tmap = TensorMap(maps=maps, phases=phases, steps=steps)
+    directory = os.path.dirname(os.path.abspath(filename))
+    with tempfile.NamedTemporaryFile(dir=directory, prefix='.tmap_', suffix='.h5', delete=False) as f:
+        temp = f.name
+    try:
+        tmap.to_h5(temp)
+        with h5py.File(temp, 'r+') as h:
+            h['TensorMap'].attrs.update(iteration=iteration, stage=stage, validated=final,
+                                        phase_str=phase_str, B0=B0)
+        replace = getattr(os, 'replace', os.rename)
+        if keep_iterations and not final:
+            stem, ext = os.path.splitext(filename)
+            archive = '{}_iter{:04d}{}'.format(stem, iteration, ext)
+            # Publish the numbered file first. Link on the same filesystem to
+            # avoid a second full-map copy while this is the latest iteration.
+            replace(temp, archive)
+            try:
+                os.link(archive, temp)
+            except (AttributeError, OSError):
+                shutil.copyfile(archive, temp)
+        replace(temp, filename)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+    logging.info('Saved %s TensorMap at iteration %d to %s', stage, iteration, filename)
+
+
 def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma, window, max_strain,
                            grain_ids=None, dsmax=None, SF_normalized=None, B0=None,
                            sparse_dty_unit='um', frame_width=None, assignment='nearest',
@@ -703,7 +789,7 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
                            strain_tol=1.e-6, occupancy_tol=0.01, max_condition=None,
                            backend='cuda', fwd_peaks=None, geometry=None, verbose=1,
                            max_backtracks=8, relative_tol=1.e-4, plateau_strain_tol=5.e-5,
-                           patience=2, clean_holdout=False):
+                           patience=2, clean_holdout=False, tmap_file=None, keep_iterations=True):
     """Alternate measured-ray backprojection and regularized strain refinement.
 
     Args:
@@ -740,6 +826,10 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
             and occupancy_tol. A reduced step always requires rematching.
         clean_holdout: Exclude ambiguous validation pixels even for nearest
             assignment. All initially held pixel IDs remain reserved.
+        tmap_file: Optional TensorMap path updated after each complete outer
+            iteration, after the optional subgrain pass and after validation.
+            Interim maps are provisional. Only the final map uses accepted fits.
+        keep_iterations: Also retain numbered intermediate maps beside tmap_file.
     Returns:
         dict: DS updates strain matrices on original labels for accepted grains.
             Original U and labels are shared. Each report has independent
@@ -782,17 +872,30 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
     if isinstance(unit, bytes):
         unit = unit.decode('ascii')
     y0_um = y0*strain._unit_to_mm(sparse_dty_unit)*1000.
+    cell = None
     if B0 is None or geometry is None or frame_width is None:
         from ImageD11.sinograms import dataset
         ds = dataset.load(dset_file)
+        if B0 is None or tmap_file is not None:
+            cell = ds.get_phases_from_disk().unitcells[phase_str]
         if B0 is None:
-            B0 = ds.get_phases_from_disk().unitcells[phase_str].B
+            B0 = cell.B
         if geometry is None:
             from ImageD11 import parameters
             from ImageD11.forward_model import pars_conversion
             geometry = pars_conversion.convert_ImageD11pars2p(parameters.read_par_file(ds.parfile))
         if frame_width is None:
             frame_width = abs(ds.ostep)
+    if tmap_file is not None:
+        tmap_file = os.path.abspath(tmap_file)
+        if dset_file is not None and tmap_file == os.path.abspath(dset_file):
+            raise ValueError('TensorMap and input dataset paths must differ')
+        if not os.path.isdir(os.path.dirname(tmap_file)):
+            raise IOError('Missing TensorMap output directory for {}'.format(tmap_file))
+        if cell is not None and not np.allclose(cell.B, B0):
+            from ImageD11 import indexing, unitcell
+            params = indexing.ubitocellpars(np.linalg.inv(B0))
+            cell = unitcell.unitcell(params, cell.symmetry, name=phase_str)
     if not 0 <= frame_width <= 180:
         raise ValueError('frame_width must be in [0, 180] degrees')
     config = np.r_[sig, window[1:], float(frame_width)]
@@ -815,7 +918,10 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
             continue
         states.append(_grain(DS, gid, ids, B0, unit, halo, rows, geometry, y0_um, window))
     if not states:
-        return _output(DS, states, results, np.empty((0, 3), dtype=int))
+        result = _output(DS, states, results, np.empty((0, 3), dtype=int))
+        if tmap_file is not None:
+            _save_tmap(tmap_file, result, phase_str, cell, B0, 0, 'final', keep_iterations)
+        return result
     pairs = _split(states, holdout_every)
     if verbose:
         logging.info('Matching window (um, deg, pixel) %s, assignment %s, clean holdout %s',
@@ -846,6 +952,10 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
             support[state['grain']['mask']] += state['occupancy'] >= 0.5
         history.append(dict(iteration=iteration+1, overlap=int((support > 1).sum()),
                             volume=sum(float(s['occupancy'].sum()) for s in states)))
+        if tmap_file is not None:
+            _save_tmap(tmap_file, _iteration_map(DS, states), phase_str, cell, B0,
+                       iteration+1, 'affine', keep_iterations)
+    completed = len(history)
     for state in states:
         _restore_best(state)
     if subgrain_size is not None and any(s.get('stable') for s in states):
@@ -860,6 +970,10 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
                 state['history'].append(info)
                 if verbose:
                     _log_step(state, info)
+        completed += 1
+        if tmap_file is not None:
+            _save_tmap(tmap_file, _iteration_map(DS, states), phase_str, cell, B0,
+                       completed, 'subgrain', keep_iterations)
     for state in states:
         gid = state['gid']
         info = _report(state, window, backend)
@@ -870,4 +984,6 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
                          info.get('best_iteration'))
     result = _output(DS, states, results, pairs)
     result['history'] = history
+    if tmap_file is not None:
+        _save_tmap(tmap_file, result, phase_str, cell, B0, completed, 'final', keep_iterations)
     return result
