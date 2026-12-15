@@ -896,7 +896,7 @@ def read_sparse_cuda(h5name, verbose=1, max_memory_gb=None):
         for key in ['gxyz', 'ds', 'eta_deg', 'dty_positions', 'rot_angles', 'rot_start_each_dty']:
             if key in hin:
                 sparse_cuda_dict[key] = hin[key][()]
-        if 'filter_parameters' in hin.attrs:
+        if hin.attrs.get('filter_parameters'):
             sparse_cuda_dict['filter_parameters'] = json.loads(hin.attrs['filter_parameters'])
     if verbose >= 2:
         print("Finished reading data from {}".format(h5name))
@@ -936,6 +936,18 @@ REQUIRED_SPARSE_CUDA_KEYS = ('rows', 'cols', 'intensities', 'nnzs', 'nnzs_sum',
                              'dty_indices', 'dtys', 'rots', 'nr_rot_per_dty')
 
 
+def _filter_mismatch(stored, requested):
+    for key, value in requested.items():
+        old = stored.get(key)
+        if isinstance(value, float) and isinstance(old, (int, float)):
+            if abs(value - old) <= 1e-12 * max(1.0, abs(value)):
+                continue
+        if value != old:
+            return "filter_parameters[{}] is {} in the file but {} was requested".format(
+                key, old, value)
+    return None
+
+
 def check_prefiltered_sparse_cuda(sparse_cuda_dict, phase_str, dsmin=None, dsmax=None,
                                   ds_tol=None, thres_int=None, verbose=1):
     """Validate a prefiltered file and warn when its recorded settings differ."""
@@ -950,17 +962,69 @@ def check_prefiltered_sparse_cuda(sparse_cuda_dict, phase_str, dsmin=None, dsmax
         return
     requested = {'phase_str': phase_str, 'dsmin': dsmin, 'dsmax': dsmax,
                  'ds_tol': ds_tol, 'thres_int': thres_int}
-    for key, value in requested.items():
-        if value is None or key not in stored:
+    reason = _filter_mismatch(stored, requested)
+    if reason and verbose >= 1:
+        logging.warning(reason)
+
+
+def _sparse_filter_parameters(path):
+    """Inspect the header before allocating any detector arrays."""
+    with h5py.File(path, 'r') as h5:
+        missing = [key for key in REQUIRED_SPARSE_CUDA_KEYS if key not in h5]
+        if missing:
+            raise ValueError("Missing sparse columns {}".format(missing))
+        stored = json.loads(h5.attrs.get('filter_parameters') or '{}')
+        if stored is None:
+            return {}
+        if not isinstance(stored, dict):
+            raise ValueError("Invalid filter_parameters")
+        return stored
+
+
+def _sparse_cache_paths(path):
+    """Include the numbered siblings published by _save_prefiltered_cache."""
+    stem, ext = os.path.splitext(path)
+    sibling = stem + '_prefiltered' + ext
+    yield path
+    yield sibling
+    directory, prefix = os.path.split(stem + '_prefiltered_')
+    for name in sorted(os.listdir(directory)):
+        base, suffix = os.path.splitext(name)
+        if suffix == ext and base.startswith(prefix) and base[len(prefix):].isdigit():
+            yield os.path.join(directory, name)
+
+
+def _find_sparse_cache(path, settings):
+    """Return a matching cache or an unfiltered source and a safe output path."""
+    raw = None
+    stem, ext = os.path.splitext(path)
+    output = stem + '_prefiltered' + ext if os.path.exists(path) else path
+    for candidate in _sparse_cache_paths(path):
+        if not os.path.isfile(candidate):
             continue
-        old = stored[key]
-        if isinstance(value, float) and isinstance(old, (int, float)):
-            same = abs(value - old) <= 1e-12 * max(1.0, abs(value))
-        else:
-            same = value == old
-        if not same and verbose >= 1:
-            logging.warning("filter_parameters[{}] is {} in the file but {} was requested".format(
-                key, old, value))
+        try:
+            stored = _sparse_filter_parameters(candidate)
+        except (ValueError, TypeError, IOError) as exc:
+            logging.warning("Cannot verify sparse cache %s: %s", candidate, exc)
+            continue
+        if not stored:
+            if candidate == path:
+                raw = path
+            continue
+        origin = stored.get('source')
+        if raw and origin != raw:
+            continue
+        if (origin in (path, os.path.join(os.path.dirname(path), 'sparse_cuda.h5'))
+                and os.path.isfile(origin) and os.path.getmtime(candidate) < os.path.getmtime(origin)):
+            logging.warning("Skipping %s because %s is newer", candidate, origin)
+            continue
+        reason = _filter_mismatch(stored, settings)
+        if reason:
+            if candidate == path:
+                logging.warning("Skipping %s: %s", candidate, reason)
+            continue
+        return candidate, None
+    return raw, output
 
 
 def _save_prefiltered_cache(path, sparse, settings):
@@ -1014,11 +1078,9 @@ def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=Non
         chunk_size (int): chunk size for reading sparse pixels file
         cuda_peakfile (str): cuda peaks filename excluding the analysis path
         verbose (int): 0, 1 or 2, verbose level
-        prefiltered (bool): the file already holds filtered pixels and the g-vectors
-            are not needed; load it as it is instead of recomputing them. If the
-            file is missing, filter the source scans and save the filtered file
-            at the requested path. If filter_parameters is absent or empty,
-            filter the file's pixels and save them in a sibling cache.
+        prefiltered (bool): reuse the file or a filtered sibling with matching
+            filter_parameters. Filter an unmarked file once. Rebuild incompatible
+            caches from source scans without overwriting existing files.
         keep_derived (bool): keep gxyz, ds, eta_deg, dty_positions and rot_angles in
             the filtered result; the reconstruction path does not need them
         max_memory_gb (float): refuse to load a sparse file larger than this
@@ -1030,23 +1092,33 @@ def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=Non
     source = os.path.abspath(os.path.join(ds.analysispath, cuda_peakfile))
     cache_path = None
     if prefiltered:
-        # Open directly so a missing file cannot be populated with raw pixels.
-        if os.path.exists(source):
-            sparse_cuda_dict = read_sparse_cuda(source, verbose, max_memory_gb=max_memory_gb)
-            if sparse_cuda_dict.get('filter_parameters'):
-                check_prefiltered_sparse_cuda(sparse_cuda_dict, phase_str, dsmin=dsmin, dsmax=dsmax,
-                                              ds_tol=ds_tol, thres_int=thres_int, verbose=verbose)
-                sparse_cuda_dict['_sparse_source'] = source + " (prefiltered file)"
-                return sparse_cuda_dict
+        settings = dict(phase_str=phase_str, dsmin=dsmin, dsmax=dsmax, ds_tol=ds_tol,
+                        thres_int=thres_int, y0=y0, is_um_by_default=is_um_by_default,
+                        f2scan=f2scan, used_cf_template=cf_template is not None)
+        if cf_template is not None:
+            settings['gv_tol'] = gv_tol
+        settings = {key: value.tolist() if isinstance(value, (np.ndarray, np.generic)) else value
+                    for key, value in settings.items()}
+        selected, cache_path = _find_sparse_cache(source, settings)
+        if selected is None and source == os.path.abspath(os.path.join(ds.analysispath, 'sparse_cuda_filter.h5')):
+            raw = os.path.abspath(os.path.join(ds.analysispath, 'sparse_cuda.h5'))
+            if os.path.isfile(raw):
+                selected, raw_output = _find_sparse_cache(raw, settings)
+                if raw_output is None:
+                    cache_path = None
+        if cache_path is None:
+            logging.info("Reusing prefiltered sparse pixels from %s", selected)
+            sparse_cuda_dict = read_sparse_cuda(selected, verbose, max_memory_gb=max_memory_gb)
+            sparse_cuda_dict['_sparse_source'] = selected + " (prefiltered file)"
+            return sparse_cuda_dict
+        if selected is not None:
+            source = selected
             logging.warning("Sparse file %s has no filter_parameters metadata. Filtering its pixels in memory.",
                             source)
-            stem, ext = os.path.splitext(source)
-            cache_path = stem + "_prefiltered" + ext
+            sparse_cuda_dict = read_sparse_cuda(source, verbose, max_memory_gb=max_memory_gb)
         else:
-            logging.warning("Prefiltered sparse file %s is missing. Filtering source scans in memory.",
-                            source)
+            logging.warning("No matching prefiltered sparse file for %s. Filtering source scans in memory.", source)
             sparse_cuda_dict = _read_sparse_scans(ds, f2scan, chunk_size, verbose)
-            cache_path = source
             source = os.path.abspath(dset_file) + " (dataset scan links)"
     else:
         sparse_cuda_dict = auto_load_sparse_cuda(
@@ -1061,12 +1133,7 @@ def auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=None, dsmax=Non
     del sparse_cuda_dict
     gc.collect()
     if cache_path is not None:
-        settings = dict(phase_str=phase_str, dsmin=dsmin, dsmax=dsmax, ds_tol=ds_tol,
-                        thres_int=thres_int, y0=y0, is_um_by_default=is_um_by_default,
-                        f2scan=f2scan, gv_tol=gv_tol, used_cf_template=cf_template is not None,
-                        source=source)
-        settings = {key: value.tolist() if isinstance(value, (np.ndarray, np.generic)) else value
-                    for key, value in settings.items()}
+        settings.update(source=source, gv_tol=gv_tol.tolist() if isinstance(gv_tol, np.generic) else gv_tol)
         saved = _save_prefiltered_cache(cache_path, sparse_cuda_dict_filtered, settings)
         sparse_cuda_dict_filtered['filter_parameters'] = settings
         logging.info("Saved filtered sparse pixels to %s. Use this file with prefiltered=True.", saved)

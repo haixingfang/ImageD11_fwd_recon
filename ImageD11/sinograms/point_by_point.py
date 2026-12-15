@@ -1338,6 +1338,7 @@ def compute_origins(singlemap, sample_mask,
     """
     # set up empty array to hold corrected lx positions
     lx_modified = np.zeros_like(sinomega)
+    tolsq = hkl_tol * hkl_tol
 
     # the game is to loop over omega as the outside loop
     # then loop over dty as the inside loop
@@ -1414,7 +1415,7 @@ def compute_origins(singlemap, sample_mask,
                                 hklr = np.round(hklf)
                                 err = ((hklf - hklr) ** 2).sum()
 
-                                if err < hkl_tol:
+                                if err < tolsq:
                                     sx_weight_prod_cumsum += sx_grid[i, j] * weights[i, j]
                                     sy_weight_prod_cumsum += sy_grid[i, j] * weights[i, j]
                                     weight_cumsum += weights[i, j]
