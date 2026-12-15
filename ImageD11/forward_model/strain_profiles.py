@@ -87,6 +87,7 @@ def profiles(obs, limits, start, initial, coords, jac, ids, basis, occupancy, co
     """Evaluate P and dP/de, or apply the transpose to an occupancy residual."""
     st, sw, sf, ss, angle, radius, width = config
     nterm = (result.shape[1] - 1)//6
+    local = np.empty(6)
     for row in range(len(result)):
         i = start + row
         for j in range(limits[i, 0], limits[i, 1]):
@@ -107,17 +108,27 @@ def profiles(obs, limits, start, initial, coords, jac, ids, basis, occupancy, co
                 lo, hi = (w - width/2.)/sw, (w + width/2.)/sw
                 rocking = 0.5*(math.erf(hi/math.sqrt(2.)) - math.erf(lo/math.sqrt(2.)))
                 slope = (math.exp(-0.5*lo*lo) - math.exp(-0.5*hi*hi))/(math.sqrt(2.*math.pi)*sw)
-            if adjoint:
+            if adjoint == 1:
                 gradient[v] += residual[i]*beam*rocking
                 continue
             value = occupancy[v]*beam*rocking
-            result[row, 0] += value
-            if nterm:
+            if adjoint == 0:
+                result[row, 0] += value
+            if nterm or adjoint >= 2:
                 for k in range(6):
                     d = value*(t/st*jac[j, 0, k] + f/sf*jac[j, 2, k] + s/ss*jac[j, 3, k])
                     d += occupancy[v]*beam*slope*jac[j, 1, k]
-                    for m in range(nterm):
-                        result[row, 1 + m*6 + k] += basis[v, m]*d
+                    if adjoint == 2:
+                        result[row, 0] += d*gradient[6*v+k]
+                    elif adjoint == 3:
+                        gradient[6*v+k] += d*residual[i]
+                    elif adjoint == 4:
+                        local[k] = d
+                        for l in range(k+1):
+                            gradient[36*v+6*k+l] += residual[i]*d*local[l]
+                    else:
+                        for m in range(nterm):
+                            result[row, 1 + m*6 + k] += basis[v, m]*d
 
 
 class ProfileModel(object):
@@ -132,6 +143,51 @@ class ProfileModel(object):
             self.device = DeviceProfiles(data, self.basis)
         elif backend != 'cpu':
             raise ValueError("backend must be 'cpu' or 'cuda'")
+
+    def linearize(self, field, occupancy):
+        """Cache event derivatives at one Gauss-Newton iterate until the next evaluation."""
+        if np.shape(field) != (len(self.basis), 6) or np.shape(occupancy) != (len(self.basis),):
+            raise ValueError('Expected six strain components and one weight per voxel')
+        self.weights = occupancy
+        inv = inverse_stretch(field)
+        if self.device is not None:
+            return self.device.linearize(inv, occupancy)
+        d = self.data
+        self.coords, self.jac = project(d['events'], d['ids'], inv, d['geom'], True)
+        return self._product(0, None)
+
+    def _product(self, mode, vector):
+        """Modes 0/2/3/4 compute prediction, Jv, transpose and local Gram blocks."""
+        if mode == 2 and np.shape(vector) != (len(self.weights), 6):
+            raise ValueError('Expected a six-component step per voxel')
+        if mode >= 3 and np.shape(vector) != (len(self.data['obs']),):
+            raise ValueError('Expected a vector with one entry per observation')
+        if self.device is not None:
+            return self.device.product(mode, vector)
+        d = self.data
+        out = np.zeros((len(d['obs']), 1))
+        gradient = np.zeros(len(self.weights)*(36 if mode == 4 else 6))
+        residual = np.empty(0)
+        if mode == 2:
+            gradient = vector.ravel()
+        elif mode >= 3:
+            residual = vector
+        profiles(d['obs'], d['limits'], 0, d['initial'], self.coords, self.jac, d['ids'],
+                 self.basis, self.weights, d['config'], out, residual, gradient, mode)
+        return out[:, 0] if mode < 3 else gradient
+
+    def product(self, field_step):
+        """Apply the unnormalized pixel Jacobian to local six-component increments."""
+        return self._product(2, field_step)
+
+    def transpose(self, residual):
+        """Backproject the pixel residual into six components per voxel."""
+        return self._product(3, residual).reshape(-1, 6)
+
+    def blocks(self, weights):
+        """Local event Gram approximation for block preconditioning."""
+        lower = self._product(4, weights).reshape(-1, 6, 6)
+        return lower + np.tril(lower, -1).transpose(0, 2, 1)
 
     def close(self):
         if self.device is not None:
@@ -158,10 +214,14 @@ class ProfileModel(object):
             end = min(size, start + 32768)
             out = np.zeros((end - start, dim + 1))
             profiles(d['obs'], d['limits'], start, d['initial'], coords, jac, d['ids'],
-                     self.basis, occupancy, d['config'], out, residual, gradient, adjoint)
+                     self.basis, occupancy, d['config'], out, residual, gradient, int(adjoint))
             values[start:end] = out[:, 0]
             if derivative:
-                block = np.column_stack((np.ones(end - start), d['measured'][start:end], out))
+                root = np.ones(end-start)
+                if 'root' in d:
+                    root = d['root'][start:end]
+                    out *= root[:, None]
+                block = np.column_stack((root, d['measured'][start:end], out))
                 for group, left, right in fragments(d['cuts'], start, end):
                     a = block[left:right]
                     moments[group] += np.dot(a.T, a)
@@ -184,3 +244,18 @@ def tensors(field):
 
 def inverse_stretch(field):
     return np.linalg.inv(np.eye(3) + tensors(field))
+
+
+def normalize(values, data):
+    """Return centred unit profiles and inverse norms for the weighted Jacobian."""
+    g = data['group']
+    if 'root' in data:
+        root = data['root']
+        means = np.bincount(g, weights=values*root*root)/data['mass']
+        centred = root*(values-means[g])
+    else:
+        centred = values-(np.bincount(g, weights=values)/np.diff(data['cuts']))[g]
+    norm = np.sqrt(np.bincount(g, weights=centred*centred))
+    inverse = np.zeros_like(norm)
+    np.divide(1., norm, out=inverse, where=norm > 0.)
+    return centred*inverse[g], inverse

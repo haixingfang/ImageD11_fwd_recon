@@ -82,14 +82,16 @@ __global__ void profiles(int start, int n, int terms, int adjoint,
                          const double *coords, const double *jac, const int *ids,
                          const double *basis, const double *occupancy, const double *p,
                          const double *measured, double *values, double *gradient,
-                         double *matrix) {
+                         double *matrix, const double *root, int weighted) {
     int row=blockIdx.x*blockDim.x+threadIdx.x;
     if(row>=n) return;
     int i=start+row;
     const double *o=obs+4LL*i;
-    double value=0.;
+    double value=0., local_grad[6];
+    double weight=1.;
+    if(weighted && terms) weight=root[i];
     if(terms) {
-        matrix[row]=1.;
+        matrix[row]=weight;
         matrix[n+row]=measured[i];
         for(int k=0;k<terms*6;k++) matrix[(k+3)*n+row]=0.;
     }
@@ -110,25 +112,32 @@ __global__ void profiles(int start, int n, int terms, int adjoint,
             rock=0.5*(erf(hi/sqrt(2.))-erf(lo/sqrt(2.)));
             slope=(exp(-0.5*lo*lo)-exp(-0.5*hi*hi))/(2.5066282746310005*p[1]);
         }
-        if(adjoint) {
+        if(adjoint==1) {
             atomicAdd(gradient+v,values[i]*beam*rock);
             continue;
         }
         double amp=occupancy[v]*beam;
-        value+=amp*rock;
-        if(terms) {
+        if(!adjoint) value+=amp*rock;
+        if(terms || adjoint>=2) {
             for(int k=0;k<6;k++) {
                 const double *d=jac+24LL*j+k;
                 double local=amp*(rock*(t/p[0]*d[0]+f/p[2]*d[12]+s/p[3]*d[18])+slope*d[6]);
-                for(int m=0;m<terms;m++) {
-                    double b=basis[v*terms+m];
-                    if(b!=0.) matrix[(3+6*m+k)*n+row]+=local*b;
+                if(adjoint==2) value+=local*gradient[6LL*v+k];
+                else if(adjoint==3) atomicAdd(gradient+6LL*v+k,local*values[i]);
+                else if(adjoint==4) {
+                    local_grad[k]=local;
+                    for(int l=0;l<=k;l++) atomicAdd(gradient+36LL*v+6*k+l,values[i]*local*local_grad[l]);
+                } else {
+                    for(int m=0;m<terms;m++) {
+                        double b=basis[v*terms+m];
+                        if(b!=0.) matrix[(3+6*m+k)*n+row]+=weight*local*b;
+                    }
                 }
             }
         }
     }
-    if(!adjoint) values[i]=value;
-    if(terms) matrix[2*n+row]=value;
+    if(!adjoint || adjoint==2) values[i]=value;
+    if(terms) matrix[2*n+row]=weight*value;
 }
 
 // One block per reflection fragment and pair of columns.
@@ -181,8 +190,12 @@ class DeviceProfiles(object):
         arrays = dict((k, data[k]) for k in ('events', 'ids', 'geom', 'obs', 'initial',
                                               'limits', 'config', 'measured'))
         arrays['basis'] = basis
+        self.nv = len(basis)
+        self.weighted = np.int32('root' in data)
+        if self.weighted:
+            arrays['root'] = data['root']
         sizes = dict(coords=4*self.ne, jac=24*self.ne, values=self.no, inv=9*len(basis),
-                     occupancy=len(basis), gradient=len(basis), error=1)
+                     occupancy=len(basis), gradient=36*len(basis), error=1)
         available = free - sum(a.nbytes for a in arrays.values()) - 8*sum(sizes.values())
         self.tile = min(self.no, 131072, available//(16*self.dim))
         self.groups = min(len(self.cuts)-1, 256, available//(16*(self.dim**2+1)))
@@ -204,7 +217,7 @@ class DeviceProfiles(object):
             allocation.free()
         self.buffers.clear()
 
-    def evaluate(self, inverse, occupancy, derivative, residual):
+    def _project(self, inverse, occupancy, derivative):
         b, cuda = self.buffers, self.cuda
         cuda.memcpy_htod(b['inv'], np.ascontiguousarray(inverse, dtype=float))
         cuda.memcpy_htod(b['occupancy'], np.ascontiguousarray(occupancy, dtype=float))
@@ -214,6 +227,37 @@ class DeviceProfiles(object):
                      block=(128, 1, 1), grid=((self.ne+127)//128, 1))
         if cuda.from_device(b['error'], (1,), np.int32)[0]:
             raise ValueError('Invalid diffraction projection on GPU')
+
+    def linearize(self, inverse, occupancy):
+        """Cache the four-by-six derivatives per event for the inner CG loop."""
+        self._project(inverse, occupancy, True)
+        return self.product(0, None)
+
+    def product(self, mode, vector):
+        """Apply a voxel operator with resident event derivatives and bounded output."""
+        b, cuda = self.buffers, self.cuda
+        size = (36 if mode == 4 else 6)*self.nv
+        if mode == 2:
+            cuda.memcpy_htod(b['gradient'], np.ascontiguousarray(vector, dtype=float))
+        elif mode >= 3:
+            cuda.memcpy_htod(b['values'], np.ascontiguousarray(vector, dtype=float))
+            cuda.memset_d32(b['gradient'], 0, 2*size)
+        self._launch(0, self.no, 0, mode)
+        if mode >= 3:
+            return cuda.from_device(b['gradient'], (size,), np.float64)
+        return cuda.from_device(b['values'], (self.no,), np.float64)
+
+    def _launch(self, start, n, terms, mode):
+        b = self.buffers
+        self.profile(np.int32(start), np.int32(n), np.int32(terms), np.int32(mode),
+                     b['obs'], b['limits'], b['initial'], b['coords'], b['jac'], b['ids'],
+                     b['basis'], b['occupancy'], b['config'], b['measured'], b['values'],
+                     b['gradient'], b['matrix'], b.get('root', b['measured']), self.weighted,
+                     block=(128, 1, 1), grid=((n+127)//128, 1))
+
+    def evaluate(self, inverse, occupancy, derivative, residual):
+        b, cuda = self.buffers, self.cuda
+        self._project(inverse, occupancy, derivative)
         if residual is not None:
             cuda.memcpy_htod(b['values'], np.ascontiguousarray(residual, dtype=float))
             cuda.memset_d32(b['gradient'], 0, 2*len(occupancy))
@@ -222,11 +266,7 @@ class DeviceProfiles(object):
             moments = np.zeros((len(self.cuts)-1, self.dim, self.dim))
         for start in range(0, self.no, self.tile):
             n = min(self.no-start, self.tile)
-            self.profile(np.int32(start), np.int32(n), np.int32(self.terms if derivative else 0),
-                         np.int32(residual is not None), b['obs'], b['limits'], b['initial'],
-                         b['coords'], b['jac'], b['ids'], b['basis'], b['occupancy'], b['config'],
-                         b['measured'], b['values'], b['gradient'], b['matrix'],
-                         block=(128, 1, 1), grid=((n+127)//128, 1))
+            self._launch(start, n, self.terms if derivative else 0, int(residual is not None))
             if derivative:
                 pieces = list(fragments(self.cuts, start, start+n))
                 for j in range(0, len(pieces), self.groups):

@@ -89,11 +89,13 @@ def _frame_dty(sparse, nrot, dtys, starts, counts, scale):
 
 
 @njit
-def _match_frames(frames, starts, counts, rows, cols, first, last, pred, data, radius, chunk_size, dty, tol_dty, indices):
+def _match_frames(frames, starts, counts, rows, cols, first, last, pred, data, radius, chunk_size, dty, tol_dty, indices, angles, sigma):
     """Search detector rows in each candidate frame. Work space is bounded by one frame or chunk."""
     pixels = []
     matches = []
     ambiguous = []
+    confidence = []
+    weighted = len(sigma) > 0
     for j in range(len(frames)):
         frame = frames[j]
         start = starts[frame]
@@ -103,7 +105,8 @@ def _match_frames(frames, starts, counts, rows, cols, first, last, pred, data, r
             z = rows[begin:end]
             size = len(z)
             best = np.full(size, -1, dtype=np.int64)
-            distance = np.full(size, radius*radius)
+            distance = np.full(size, np.inf)
+            second = np.full(size if weighted else 0, np.inf)
             overlap = np.zeros(size, dtype=np.bool_)
             # Reversed scans and unsorted sparse frames must keep their original indices.
             descending = z[0] > z[-1]
@@ -117,6 +120,10 @@ def _match_frames(frames, starts, counts, rows, cols, first, last, pred, data, r
                 p = pred[k]
                 if abs(data[p, 7] - dty[j]) > tol_dty:
                     continue
+                motor = 0.
+                if weighted:
+                    dw = (data[p, 8]-angles[frame]+180.) % 360. - 180.
+                    motor = ((data[p, 7]-dty[j])/sigma[0])**2 + (dw/sigma[1])**2
                 y0, z0 = data[p, 0], data[p, 1]
                 lo, hi = 0, size
                 if ordered:
@@ -132,21 +139,32 @@ def _match_frames(frames, starts, counts, rows, cols, first, last, pred, data, r
                     r2 = dy*dy + dz*dz
                     if r2 > radius*radius:
                         continue
+                    if weighted:
+                        r2 = motor + (dy/sigma[2])**2 + (dz/sigma[3])**2
                     previous = best[i]
+                    competing = False
                     if previous >= 0:
                         for field in range(2, 7):
                             if data[p, field] != data[previous, field]:
+                                competing = True
                                 overlap[i] = True
                                 break
                     if previous < 0 or r2 < distance[i] or (r2 == distance[i] and indices[p] < indices[previous]):
+                        if weighted and competing:
+                            second[i] = distance[i]
                         best[i] = p
                         distance[i] = r2
+                    elif weighted and competing and r2 < second[i]:
+                        second[i] = r2
             for i in range(size):
                 if best[i] >= 0:
                     pixels.append(begin + i)
                     matches.append(best[i])
                     ambiguous.append(overlap[i])
-    return np.asarray(pixels, dtype=np.int64), np.asarray(matches, dtype=np.int64), np.asarray(ambiguous, dtype=np.bool_)
+                    if weighted:
+                        # Only the nearest distinct grain/HKL/eta branch competes with the winner.
+                        confidence.append(1./(1. + np.exp(0.5*(distance[i]-second[i]))))
+    return np.asarray(pixels, dtype=np.int64), np.asarray(matches, dtype=np.int64), np.asarray(ambiguous, dtype=np.bool_), np.asarray(confidence, dtype=np.float64)
 
 
 def _half_step(values, circular=False):
@@ -207,7 +225,7 @@ def match_grain_sparse_pixels(cf_fwd_sub, sparse_cuda_dict, tol_dty, tol_omega, 
     return sub
 
 
-def _prepare_matches(cf_fwd_sub, sparse_cuda_dict, tol_dty, tol_omega, tol_pixel, sparse_dty_unit, batch_size):
+def _prepare_matches(cf_fwd_sub, sparse_cuda_dict, tol_dty, tol_omega, tol_pixel, sparse_dty_unit, batch_size, sigma=None):
     """Validate once and share the same assignment rule between individual and whole-map workflows."""
     sp = sparse_cuda_dict
     if sparse_dty_unit not in ('mm', 'um'):
@@ -229,14 +247,15 @@ def _prepare_matches(cf_fwd_sub, sparse_cuda_dict, tol_dty, tol_omega, tol_pixel
         if values.ndim != 1 or values.size != len(fwd['dty']) or not np.isfinite(values).all():
             raise ValueError('Invalid forward column {}.'.format(key))
     dty = _frame_dty(sp, nrot, dtys, starts, counts, scale)
-    matches = _iter_matches(fwd, sp, layout, dty, scale, tol_dty, tol_omega, tol_pixel, batch_size)
+    matches = _iter_matches(fwd, sp, layout, dty, scale, tol_dty, tol_omega, tol_pixel, batch_size, sigma)
     return matches, layout, dty
 
 
-def _iter_matches(fwd, sp, layout, dty, scale, tol_dty, tol_omega, tol_pixel, batch_size):
+def _iter_matches(fwd, sp, layout, dty, scale, tol_dty, tol_omega, tol_pixel, batch_size, sigma):
     """Yield pixel indices, assigned forward rows and ambiguity flags one translation at a time."""
     nrot, dtys, rots, counts, starts, unused = layout
     rows, cols = np.asarray(sp['rows']), np.asarray(sp['cols'])
+    widths = np.empty(0) if sigma is None else np.asarray(sigma, dtype=float)
     by_dty = np.argsort(fwd['dty'])
     sorted_dty = np.asarray(fwd['dty'][by_dty], dtype=float)
     for scan in range(len(dtys)):
@@ -262,15 +281,20 @@ def _iter_matches(fwd, sp, layout, dty, scale, tol_dty, tol_omega, tol_pixel, ba
         active = np.flatnonzero((first < last) & (counts[block] > 0))
         if not active.size:
             continue
-        data = np.empty((len(indices), 8), dtype=float)
+        data = np.empty((len(indices), 9), dtype=float)
         for i, key in enumerate(('det_pixel_y', 'det_pixel_z', 'grainID', 'h', 'k', 'l', 'eta', 'dty')):
             data[:, i] = fwd[key][indices]
         data[:, 6] = data[:, 6] > 0
-        hit, matched, overlap = _match_frames(active + base, starts, counts, rows, cols,
+        if sigma is not None:
+            data[:, 8] = fwd['omega'][indices]
+        hit, matched, overlap, confidence = _match_frames(active + base, starts, counts, rows, cols,
                                               first[active], last[active], pred, data,
-                                              float(tol_pixel), batch_size, measured[active], tol_dty, indices)
+                                              float(tol_pixel), batch_size, measured[active], tol_dty, indices, rots, widths)
         if hit.size:
-            yield hit, indices[matched], overlap
+            if sigma is None:
+                yield hit, indices[matched], overlap
+            else:
+                yield hit, indices[matched], overlap, confidence
 
 
 def select_sparse_pixels_near_fwd_peaks(sparse_cuda_dict, fwd_peaks, pixel_tol=1, dty_tol=None,
