@@ -4,6 +4,7 @@ from __future__ import division
 import math
 import numpy as np
 from numba import njit
+from scipy.spatial.transform import Rotation
 
 __author__ = 'Haixing Fang'
 __email__ = 'haixingfang868@gmail.com'
@@ -22,7 +23,8 @@ def _projection(block, ids, inverse, geom, derivative):
     sample = geom[:9].reshape(3, 3)
     detector = geom[9:18].reshape(3, 3)
     wavelength = geom[18]
-    inv = inverse[ids]
+    joint = inverse.ndim == 4
+    inv = inverse[ids, 0] if joint else inverse[ids]
     g = np.einsum('nij,nj->ni', inv, block[:, :3])
     gx, gy, gz = np.dot(g, sample.T).T
     target = -0.5*wavelength*(gx*gx + gy*gy + gz*gz)
@@ -48,12 +50,17 @@ def _projection(block, ids, inverse, geom, derivative):
     coord = np.column_stack((geom[26] + 1000.*shift, np.degrees(angle), pixels))
     if not derivative:
         return coord, None
-    jac = np.empty((len(ids), 4, 6))
+    jac = np.empty((len(ids), 4, 9 if joint else 6))
     # d(V^-1 g0) = -V^-1 dE g. Shears perturb both symmetric entries.
-    for k, (i, j) in enumerate(((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))):
-        dg = -inv[:, :, i]*g[:, j, None]
-        if i != j:
-            dg -= inv[:, :, j]*g[:, i, None]
+    components = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
+    for k in range(jac.shape[2]):
+        if joint:
+            dg = np.einsum('nij,nj->ni', inverse[ids, k+1], block[:, :3])
+        else:
+            i, j = components[k]
+            dg = -inv[:, :, i]*g[:, j, None]
+            if i != j:
+                dg -= inv[:, :, j]*g[:, i, None]
         dx, dy, dz = np.dot(dg, sample.T).T
         dt = -wavelength*(gx*dx + gy*dy + gz*dz)
         da = (c*dx - s*dy - dt)/transverse
@@ -70,9 +77,9 @@ def _projection(block, ids, inverse, geom, derivative):
 
 
 def project(events, ids, inverse, geom, derivative=False):
-    """Return event positions (um, deg, fc, sc) and optional local (4, 6) derivatives."""
+    """Return positions (um, deg, fc, sc) and local strain or joint derivatives."""
     coords = np.empty((len(ids), 4))
-    jac = np.empty((len(ids), 4, 6)) if derivative else None
+    jac = np.empty((len(ids), 4, 9 if inverse.ndim == 4 else 6)) if derivative else None
     for start in range(0, len(ids), 32768):
         section = slice(start, start + 32768)
         coords[section], local = _projection(events[section], ids[section], inverse, geom, derivative)
@@ -87,7 +94,8 @@ def profiles(obs, limits, start, initial, coords, jac, ids, basis, occupancy, co
     """Evaluate P and dP/de, or apply the transpose to an occupancy residual."""
     st, sw, sf, ss, angle, radius, width = config
     nterm = (result.shape[1] - 1)//6
-    local = np.empty(6)
+    width_j = jac.shape[2]
+    local = np.empty(width_j)
     for row in range(len(result)):
         i = start + row
         for j in range(limits[i, 0], limits[i, 1]):
@@ -115,17 +123,17 @@ def profiles(obs, limits, start, initial, coords, jac, ids, basis, occupancy, co
             if adjoint == 0:
                 result[row, 0] += value
             if nterm or adjoint >= 2:
-                for k in range(6):
+                for k in range(width_j):
                     d = value*(t/st*jac[j, 0, k] + f/sf*jac[j, 2, k] + s/ss*jac[j, 3, k])
                     d += occupancy[v]*beam*slope*jac[j, 1, k]
                     if adjoint == 2:
-                        result[row, 0] += d*gradient[6*v+k]
+                        result[row, 0] += d*gradient[width_j*v+k]
                     elif adjoint == 3:
-                        gradient[6*v+k] += d*residual[i]
+                        gradient[width_j*v+k] += d*residual[i]
                     elif adjoint == 4:
                         local[k] = d
                         for l in range(k+1):
-                            gradient[36*v+6*k+l] += residual[i]*d*local[l]
+                            gradient[(width_j*v+k)*width_j+l] += residual[i]*d*local[l]
                     else:
                         for m in range(nterm):
                             result[row, 1 + m*6 + k] += basis[v, m]*d
@@ -134,22 +142,23 @@ def profiles(obs, limits, start, initial, coords, jac, ids, basis, occupancy, co
 class ProfileModel(object):
     """Keep fixed events and observations resident during one inner optimization."""
 
-    def __init__(self, data, basis, backend):
+    def __init__(self, data, basis, backend, joint=False):
         self.data = data
+        self.width = 9 if joint else 6
         self.basis = np.ascontiguousarray(basis, dtype=float)
         self.device = None
         if backend == 'cuda':
             from ImageD11.forward_model.cuda_strain_kernels import DeviceProfiles
-            self.device = DeviceProfiles(data, self.basis)
+            self.device = DeviceProfiles(data, self.basis, self.width)
         elif backend != 'cpu':
             raise ValueError("backend must be 'cpu' or 'cuda'")
 
     def linearize(self, field, occupancy):
         """Cache event derivatives at one Gauss-Newton iterate until the next evaluation."""
-        if np.shape(field) != (len(self.basis), 6) or np.shape(occupancy) != (len(self.basis),):
-            raise ValueError('Expected six strain components and one weight per voxel')
+        if np.shape(field) != (len(self.basis), self.width) or np.shape(occupancy) != (len(self.basis),):
+            raise ValueError('Check voxel component count and occupancy')
         self.weights = occupancy
-        inv = inverse_stretch(field)
+        inv = transform(field, derivative=True)
         if self.device is not None:
             return self.device.linearize(inv, occupancy)
         d = self.data
@@ -158,15 +167,15 @@ class ProfileModel(object):
 
     def _product(self, mode, vector):
         """Modes 0/2/3/4 compute prediction, Jv, transpose and local Gram blocks."""
-        if mode == 2 and np.shape(vector) != (len(self.weights), 6):
-            raise ValueError('Expected a six-component step per voxel')
+        if mode == 2 and np.shape(vector) != (len(self.weights), self.width):
+            raise ValueError('Incorrect voxel step shape')
         if mode >= 3 and np.shape(vector) != (len(self.data['obs']),):
             raise ValueError('Expected a vector with one entry per observation')
         if self.device is not None:
             return self.device.product(mode, vector)
         d = self.data
         out = np.zeros((len(d['obs']), 1))
-        gradient = np.zeros(len(self.weights)*(36 if mode == 4 else 6))
+        gradient = np.zeros(len(self.weights)*(self.width**2 if mode == 4 else self.width))
         residual = np.empty(0)
         if mode == 2:
             gradient = vector.ravel()
@@ -177,16 +186,16 @@ class ProfileModel(object):
         return out[:, 0] if mode < 3 else gradient
 
     def product(self, field_step):
-        """Apply the unnormalized pixel Jacobian to local six-component increments."""
+        """Apply the unnormalized pixel Jacobian to voxel increments."""
         return self._product(2, field_step)
 
     def transpose(self, residual):
-        """Backproject the pixel residual into six components per voxel."""
-        return self._product(3, residual).reshape(-1, 6)
+        """Backproject the pixel residual into local parameter space."""
+        return self._product(3, residual).reshape(-1, self.width)
 
     def blocks(self, weights):
         """Local event Gram approximation for block preconditioning."""
-        lower = self._product(4, weights).reshape(-1, 6, 6)
+        lower = self._product(4, weights).reshape(-1, self.width, self.width)
         return lower + np.tril(lower, -1).transpose(0, 2, 1)
 
     def close(self):
@@ -196,7 +205,9 @@ class ProfileModel(object):
     def evaluate(self, field, occupancy, derivative=False, residual=None):
         """Return profiles, per-reflection moments, or the occupancy backprojection."""
         d = self.data
-        inverse = inverse_stretch(field)
+        if derivative and (self.width != 6 or field.shape[1] != 6):
+            raise ValueError('Use linearize for joint voxel derivatives')
+        inverse = transform(field)
         if self.device is not None:
             return self.device.evaluate(inverse, occupancy, derivative, residual)
         coords, jac = project(d['events'], d['ids'], inverse, d['geom'], derivative)
@@ -244,6 +255,43 @@ def tensors(field):
 
 def inverse_stretch(field):
     return np.linalg.inv(np.eye(3) + tensors(field))
+
+
+def _skew(v):
+    """Matrix [v]x acting on sample-frame column vectors."""
+    return np.cross(np.eye(3), v[:, None, :])
+
+
+def transform(field, derivative=False):
+    """Return A = (I+E)^-1 R for six strains and optional rotation vector in radians.
+
+    For the joint Jacobian pack A and its nine partial derivatives per voxel.
+    The six-component path retains the compact symmetric strain kernel.
+    """
+    inv = inverse_stretch(field)
+    if field.shape[1] == 6:
+        return inv
+    if field.shape[1] != 9:
+        raise ValueError('Expected six strain or nine joint components')
+    phi = field[:, 6:]
+    rotation = Rotation.from_rotvec(phi).as_matrix()
+    matrix = inv @ rotation
+    if not derivative:
+        return matrix
+    out = np.empty((len(field), 10, 3, 3))
+    out[:, 0] = matrix
+    for k, component in enumerate(tensors(np.eye(6))):
+        out[:, k+1] = -inv @ component @ matrix
+    # dR = [J_left(phi) dphi]x R. Avoid cancellation near zero rotation.
+    theta = np.linalg.norm(phi, axis=1)
+    b = np.full_like(theta, 1./6.)
+    np.divide(theta-np.sin(theta), theta**3, out=b, where=theta > 1.e-4)
+    skew = _skew(phi)
+    a = 0.5*np.sinc(theta/(2.*np.pi))**2
+    left = np.eye(3) + a[:, None, None]*skew + b[:, None, None]*(skew @ skew)
+    for k in range(3):
+        out[:, 7+k] = inv @ _skew(left[:, :, k]) @ rotation
+    return out
 
 
 def normalize(values, data):
