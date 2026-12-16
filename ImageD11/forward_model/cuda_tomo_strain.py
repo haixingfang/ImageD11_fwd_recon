@@ -75,7 +75,7 @@ def _grain(DS, gid, ids, B0, unit, halo, peaks, geometry, y0, window):
 
 
 def _coordinates(state):
-    return profiles.project(state['events'], state['ids'], profiles.inverse_stretch(state['field']),
+    return profiles.project(state['events'], state['ids'], profiles.transform(state['field']),
                             state['geom'])[0]
 
 
@@ -237,14 +237,18 @@ def _prepare(state, rows, config, window):
     return data
 
 
-def _distance(data, values):
+def _profile_errors(data, values):
     if 'root' in data:
         norm = profiles.normalize(values, data)[0]
     else:
         norm = strain._normalise(values, data['group'], np.diff(data['cuts']))
     error = np.bincount(data['group'], weights=(norm-data['measured'])**2)
     error[np.bincount(data['group'], weights=norm**2) < 0.5] = 4.
-    return error.mean()
+    return error
+
+
+def _distance(data, values):
+    return _profile_errors(data, values).mean()
 
 
 def _normal_equations(moments):
@@ -692,14 +696,17 @@ def _voxel_step(state, data, cfg, bound, window, backend, relaxation, index, ret
     """Take one joint Gauss-Newton step with fixed reflection ownership."""
     field, old = state['field'], state['occupancy']
     delta = field-state['voxel_base']
-    model = profiles.ProfileModel(data, state['basis'], backend)
+    joint = field.shape[1] == 9
+    tile_width = 1 if joint else voxel.scale_at(index, cfg)
+    model = profiles.ProfileModel(data, state['basis'], backend, joint=joint)
     try:
         weights = old
-        fixed = index <= cfg['fixed_iterations']
+        fixed = joint or tile_width > 1 or index <= cfg['fixed_iterations']
         if not fixed:
             weights, unused, unused_after = _shape_step(model, field, old, relaxation)
         jac = voxel.VoxelJacobian(model, field, weights)
-        step, penalty, info = voxel.direction(jac, delta, weights, state['edges'], cfg, bound)
+        step, penalty, info = voxel.direction(jac, delta, weights, state['edges'], cfg, bound,
+                                             state['grain']['indices_zyx'], tile_width)
         active = info.pop('active')
         before = _distance(data, jac.values)
         cost = np.sum(delta*penalty(delta))
@@ -712,7 +719,9 @@ def _voxel_step(state, data, cfg, bound, window, backend, relaxation, index, ret
         for trial in range(retries+1):
             scale = 0.5**trial
             current = field+scale*step
-            if not np.max(abs(current)) < bound:
+            if not np.max(abs(current[:, :6])) < bound:
+                continue
+            if joint and np.max(np.linalg.norm(current[:, 6:], axis=1)) >= np.radians(cfg['max_rotation_deg']):
                 continue
             try:
                 coords = _coordinates(dict(state, field=current))
@@ -724,7 +733,9 @@ def _voxel_step(state, data, cfg, bound, window, backend, relaxation, index, ret
             correction = current-state['voxel_base']
             after = _distance(data, model.evaluate(current, weights)[0])
             if after <= before and after+np.sum(correction*penalty(correction)) < before+cost:
-                change = np.max(abs(current-field), axis=1)
+                change = np.max(abs(current[:, :6]-field[:, :6]), axis=1)
+                if joint:
+                    info['rotation_change_deg'] = float(np.degrees(np.linalg.norm(scale*step[:, 6:], axis=1).max()))
                 info.update(applied=True, step_scale=scale, max_shift=shift, train_after=after,
                             strain_change=float(change.max()), strain_change_p95=float(np.percentile(change[active], 95)),
                             status='updated')
@@ -786,7 +797,7 @@ def _voxel_pass(states, cfg, config, window, backend, bound, relaxation, retries
                     log.update(best_fixed_train=score, best_iteration=index)
                     state['voxel_candidate'] = _snapshot(trial, trial['field'], trial['occupancy'],
                                                         trial['coefficients'])
-            elif step['status'] == 'no_support' or index > cfg['fixed_iterations']:
+            elif step['status'] == 'no_support' or not step['fixed_shape']:
                 log['status'] = step['status']
             voxel.track_plateau(log, cfg)
             if verbose:
@@ -795,6 +806,86 @@ def _voxel_pass(states, cfg, config, window, backend, bound, relaxation, retries
         if checkpoint is not None:
             checkpoint(work, index)
     return completed
+
+
+def _joint_pass(states, cfg, window, backend, bound, retries, verbose, checkpoint):
+    """Only a full-resolution strain plateau can unlock local rotations.
+
+    Freeze occupancy and the original training pixels. Select the joint trial
+    before testing any candidate on the reserved Friedel pairs.
+    """
+    work = []
+    for state in states:
+        trial = dict(state)
+        work.append(trial)
+        log = dict(status='strain_not_stable', history=[])
+        state['orientation'] = log
+        if 'voxel_candidate' not in state:
+            continue
+        best = state['voxel_candidate']
+        trial.update(field=best['strain'], occupancy=best['occupancy'])
+        if state['voxel']['status'] != 'plateau':
+            continue
+        zeros = np.zeros((len(best['strain']), 3))
+        trial.update(field=np.column_stack((best['strain'], zeros)), occupancy=best['occupancy'],
+                     voxel_base=np.column_stack((state['field'], zeros)),
+                     edges=voxel.build_voxel_neighbors(state['grain'], cfg))
+        trial['coords'] = _coordinates(trial)
+        log.update(status='running', best_fixed_train=state['voxel']['best_fixed_train'])
+    completed = 0
+    for index in range(1, cfg['orientation_iterations']+1):
+        if not any(s['orientation']['status'] == 'running' for s in states):
+            break
+        for state, trial in zip(states, work):
+            log = state['orientation']
+            if log['status'] != 'running':
+                continue
+            step = _voxel_step(trial, state['fixed'], cfg, bound, window, backend, 0., index, retries)
+            step.update(iteration=index, stage='joint', fixed_train=step['train_after'])
+            log['history'].append(step)
+            if not step['applied']:
+                log['status'] = step['status']
+            elif step['fixed_train'] < log['best_fixed_train']:
+                state['joint_candidate'] = trial['field']
+                log.update(best_fixed_train=step['fixed_train'], best_iteration=index)
+            if verbose:
+                _log_step(trial, step)
+        completed = index
+        if checkpoint is not None:
+            checkpoint(work, index)
+    return completed
+
+
+def _validate_joint(state, info, window, backend):
+    """Require both training and held-out improvement over validated strain alone."""
+    log = info['orientation'] = state['orientation']
+    log['stop_reason'] = 'iteration_limit' if log['status'] == 'running' else log['status']
+    candidate = state.pop('joint_candidate', None)
+    if candidate is None:
+        if log['status'] == 'running':
+            log['status'] = 'no_descent'
+        return
+    if info.get('stage') != 'voxel':
+        log['status'] = 'strain_not_validated'
+        return
+    weights = state['occupancy']
+    trial = dict(state, field=candidate)
+    trial['coords'] = _coordinates(trial)
+    trial['best_score'] = _scores(trial, state['fixed'], backend, candidate, weights)[0]
+    score = _assess(trial, weights, window, backend)
+    log.update(strain_train=info['train_after'], strain_held=info['held_after'], **score)
+    if score['status'] != 'ok':
+        return
+    if not score['train_after'] < info['train_after']:
+        log['status'] = 'strain_train_better'
+    elif not score['held_after'] < info['held_after']:
+        log['status'] = 'strain_validation_better'
+    else:
+        info['strain_only'] = state['field']
+        state.update(field=candidate, coords=trial['coords'])
+        info.update(score)
+        info.update(stage='joint', stop_reason='joint_validated',
+                    candidate=dict(info['candidate'], strain=candidate[:, :6], rotation_rad=candidate[:, 6:]))
 
 
 def _validate_voxel(state, info, window, backend):
@@ -844,16 +935,98 @@ def _validate_voxel(state, info, window, backend):
                     candidate=dict(candidate, occupancy=weights), stop_reason='voxel_validated')
 
 
+def _diagnostics(state, info, cfg, backend):
+    """Measure the published solution at fixed ownership, once after selection."""
+    if not info['strain_accepted']:
+        return
+    field, weights = state['field'], state['occupancy']
+    model = profiles.ProfileModel(state['fixed'], state['basis'], backend, joint=field.shape[1] == 9)
+    try:
+        jac = voxel.VoxelJacobian(model, field, weights)
+        quality = voxel.local_information(jac.sensitivity(), weights, cfg)
+        info['quality'] = quality
+    finally:
+        model.close()
+    del jac
+    held = state['held_data']
+    model = profiles.ProfileModel(held, state['basis'], backend)
+    try:
+        before = _profile_errors(held, model.evaluate(state['zero'], weights)[0])
+        after = _profile_errors(held, model.evaluate(field, weights)[0])
+        if 'strain_only' in info:
+            strain_only = _profile_errors(held, model.evaluate(info['strain_only'], weights)[0])
+    finally:
+        model.close()
+    info['validation'] = dict(hkle=held['hkle'], before=before, after=after,
+                              improved_fraction=float(np.mean(after < before)),
+                              median_gain=float(np.median(before-after)),
+                              p95_error=float(np.percentile(after, 95)))
+    if 'strain_only' in info:
+        info['validation'].update(strain_only=strain_only,
+                                  joint_improved_fraction=float(np.mean(after < strain_only)))
+
+
 def _log_step(state, info):
     summary = dict((key, value) for key, value in info.items() if key not in ('candidate', 'proposal'))
     logging.info('Grain %s iteration %s: %s', state['gid'], info['iteration'], summary)
 
 
+def _original_strain(DS, B0, ids):
+    """Recover the input sample-frame Biot strain once, before any updates."""
+    labels = np.asarray(DS['labels'])
+    shape = labels.shape + (3, 3)
+    eps = np.full(shape, np.nan)
+    if 'eps_sample' in DS:
+        if np.shape(DS['eps_sample']) != shape:
+            raise ValueError('Expected eps_sample of shape {}'.format(shape))
+        eps[:] = DS['eps_sample']
+    missing = (labels >= 0) & ~np.isfinite(eps).all(axis=(-2, -1))
+    if 'eps_crystal' in DS and missing.any():
+        u = DS['U'][missing]
+        eps[missing] = np.matmul(np.matmul(u, DS['eps_crystal'][missing]), u.swapaxes(-1, -2))
+        missing &= ~np.isfinite(eps).all(axis=(-2, -1))
+
+    # B0 belongs only to the selected phase, including its unselected grains.
+    if 'phase_ids' in DS:
+        phases = np.asarray(DS['phase_ids'])
+        selected = np.unique(phases[np.isin(labels, ids) & (phases >= 0)])
+        missing &= np.isin(phases, selected)
+    for key in ('UBI', 'UB', 'B'):
+        if key not in DS or not missing.any():
+            continue
+        valid = missing & np.isfinite(DS[key]).all(axis=(-2, -1))
+        if key == 'B':
+            # U and a bare reference B0 alone contain no measured strain.
+            valid &= ~np.isclose(DS['B'], B0, rtol=1.e-7, atol=1.e-12).all(axis=(-2, -1))
+            valid &= np.isfinite(DS['U']).all(axis=(-2, -1))
+        matrices = np.asarray(DS[key][valid], dtype=float)
+        if key == 'B':
+            matrices = np.matmul(DS['U'][valid], matrices)
+        good = np.linalg.det(matrices) > 0.
+        if not good.any():
+            continue
+        ubi = matrices[good] if key == 'UBI' else np.linalg.inv(matrices[good])
+        # Same left stretch as TensorMap.eps_sample, with the supplied reference B0.
+        rotation, stretch, _ = np.linalg.svd(np.matmul(ubi.swapaxes(-1, -2), np.asarray(B0).T))
+        sites = tuple(np.argwhere(valid)[good].T)
+        eps[sites] = np.matmul(rotation * stretch[:, None, :], rotation.swapaxes(-1, -2)) - np.eye(3)
+        missing[sites] = False
+    return eps
+
+
 def _output(DS, states, results, pairs, provisional=False):
     shape = np.shape(DS['labels'])
     out = dict(DS)
-    for key in ('B', 'UB', 'UBI', 'eps_sample'):
+    for key in ('B', 'UB', 'UBI'):
         out[key] = np.array(DS[key], dtype=float, copy=True) if key in DS else np.full(shape+(3, 3), np.nan)
+    out['eps_sample_original'] = DS['eps_sample']
+    out['eps_sample'] = DS['eps_sample'].copy()
+    out['strain_updated'] = np.zeros(shape, dtype=bool)
+    out['orientation_updated'] = np.zeros(shape, dtype=bool)
+    out['rotation_rad'] = np.zeros(shape+(3,), dtype=float)
+    out['strain_active'] = np.zeros(shape, dtype=bool)
+    for key in ('min_information', 'condition', 'regularization_factor'):
+        out['strain_'+key] = np.full(shape, np.nan)
     counts = np.zeros(shape, dtype=np.int32)
     labels = np.full(shape, -1, dtype=np.int64)
     maximum = np.full(shape, np.nan, dtype=np.float32)
@@ -875,14 +1048,29 @@ def _output(DS, states, results, pairs, provisional=False):
             continue
         inside = state['inside']
         field = state['field']
-        ub = np.matmul(profiles.inverse_stretch(field), grain['UB'])
+        ub = np.matmul(profiles.transform(field), grain['UB'])
         eps = profiles.tensors(field)
         mask = tuple(grain['indices_zyx'][inside].T)
+        rotation = grain['U']
+        if field.shape[1] == 9:
+            phi = field[:, 6:]
+            rotation = np.matmul(profiles.rotation_matrices(phi), rotation)
+            if out['U'] is DS['U']:
+                out['U'] = np.array(DS['U'], dtype=float, copy=True)
+                for key in ('ipf_x', 'ipf_y', 'ipf_z', 'euler', 'Rod', 'eps_crystal'):
+                    out.pop(key, None)
+            out['U'][mask] = rotation[inside]
+            out['rotation_rad'][mask] = phi[inside]
+            out['orientation_updated'][mask] = np.any(phi[inside] != 0., axis=1)
+            report.update(U=rotation, rotation_rad=phi)
+        for key, values in report.get('quality', {}).items():
+            out['strain_'+key][mask] = values[inside]
         out['eps_sample'][mask] = eps[inside]
+        out['strain_updated'][mask] = True
         out['UB'][mask] = ub[inside]
         out['UBI'][mask] = np.linalg.inv(ub[inside])
-        out['B'][mask] = np.einsum('nji,njk->nik', grain['U'][inside], ub[inside])
-        report.update(UB=ub, strain=field, coefficients=state['coefficients'],
+        out['B'][mask] = np.einsum('nji,njk->nik', rotation[inside], ub[inside])
+        report.update(UB=ub, strain=field[:, :6], coefficients=state['coefficients'],
                       subgrain_ids=state.get('subgrain_ids'), offsets=state.get('offsets'))
     labels[counts != 1] = -1
     return dict(DS=out, grains=results, occupancy=maximum, overlap_count=counts, history=[],
@@ -909,6 +1097,9 @@ def _save_tmap(filename, result, phase_str, cell, B0, iteration, stage, keep_ite
     labels = ds['labels']
     # Cached cell metrics, strain and stress from an input TensorMap can be stale.
     keys = ('labels', 'mask', 'phase_ids', 'U', 'B', 'UB', 'UBI', 'eps_sample',
+            'eps_sample_original', 'strain_updated',
+            'orientation_updated', 'rotation_rad', 'strain_active', 'strain_condition',
+            'strain_min_information', 'strain_regularization_factor',
             'ipf_x', 'ipf_y', 'ipf_z', 'euler', 'Rod', 'completeness', 'intensity', 'nuniq', 'npks')
     maps = dict((k, ds[k]) for k in keys if k in ds and np.shape(ds[k])[:3] == labels.shape)
     maps['mask'] = strain._mask_3d(ds['mask'], 'mask')
@@ -917,10 +1108,9 @@ def _save_tmap(filename, result, phase_str, cell, B0, iteration, stage, keep_ite
     for key in ('occupancy', 'tomo_labels', 'overlap_count'):
         maps[key] = result[key]
     final = stage == 'final'
-    for kind in ('shape', 'strain'):
-        flag = kind + '_accepted' if final else 'include_' + kind
-        ids = [gid for gid, report in result['grains'].items() if report[flag]]
-        maps[kind + '_updated'] = np.isin(labels, ids)
+    flag = 'shape_accepted' if final else 'include_shape'
+    ids = [gid for gid, report in result['grains'].items() if report[flag]]
+    maps['shape_updated'] = np.isin(labels, ids)
 
     # DS inputs can lack UB and UBI on unselected or unrefined grains.
     missing = (labels >= 0) & ~np.isfinite(maps['UB']).all(axis=(-1, -2))
@@ -1030,6 +1220,16 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
             can qualify earlier. Run iterations=10 voxel steps, freezing shape
             for fixed_iterations=4. anchor=0.001 and smoothness=0.01 penalize
             corrections and neighbour differences scaled by max_strain.
+            scales=(4, 2, 1) ties increments within connected tiles for
+            coarse_iterations=2 per coarse level. iterations includes these
+            steps. adaptive=True scales penalties up to max_regularization=4
+            at weakly constrained sites. Use scales=(1,), adaptive=False for
+            uniform single-resolution fitting. refine_orientation=False by
+            default. If enabled, only after a full-resolution strain plateau,
+            fit six strains and three sample-frame rotation components with
+            frozen occupancy for orientation_iterations=4 more steps. Limit
+            the total rotation to max_rotation_deg=0.05. rotation_anchor and
+            rotation_smoothness are scaled by the squared angular bound.
             Supply sigma_deg and symmetry (proper crystal rotations) together
             for angular edge weights. After the fixed-shape phase, voxel_patience=2
             consecutive full updates must meet voxel_strain_tol=1.e-5 (P95
@@ -1040,7 +1240,13 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
             voxel['status'], which includes the validation decision.
     Returns:
         dict: DS updates strain matrices on original labels for accepted grains.
-            Original U and labels are shared. Each report has independent
+            eps_sample_original stores the input sample-frame strain, recovered
+            from crystal strain or lattice matrices where available. eps_sample
+            replaces it only at strain_updated sites. Missing strain stays NaN.
+            Labels are shared. Joint updates replace U on a copy, record
+            rotation_rad and invalidate cached orientation colours and angles.
+            Final voxel reports include local sensitivity estimates and per-HKL
+            validation errors at the published occupancy. Each report has independent
             shape_accepted and strain_accepted flags. status refers to strain.
             candidate and history contain diagnostic trials, including rejected
             estimates. best_iteration indexes affine history. With voxel
@@ -1117,6 +1323,7 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
     if not 0 <= frame_width <= 180:
         raise ValueError('frame_width must be in [0, 180] degrees')
     config = np.r_[sig, window[1:], float(frame_width)]
+    DS = dict(DS, eps_sample=_original_strain(DS, B0, ids))
     if fwd_peaks is None:
         reference = dict(DS, B=np.array(DS['B'], dtype=float, copy=True))
         reference['B'][np.isin(DS['labels'], ids)] = B0
@@ -1208,16 +1415,30 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
         completed += _voxel_pass(states, cfg, config, window, backend, max_strain, relaxation, max_backtracks,
                                  sparse_cuda_dict, sparse_dty_unit, assignment, reserved, verbose,
                                  checkpoint if tmap_file is not None else None)
+        if cfg['refine_orientation']:
+            def joint_checkpoint(work, index):
+                _save_tmap(tmap_file, _iteration_map(DS, work), phase_str, cell, B0,
+                           completed+index, 'joint', keep_iterations)
+
+            completed += _joint_pass(states, cfg, window, backend, max_strain, max_backtracks, verbose,
+                                     joint_checkpoint if tmap_file is not None else None)
     for state in states:
         gid = state['gid']
         info = _report(state, window, backend)
         if voxel_refinement:
             _validate_voxel(state, info, window, backend)
+            if cfg['refine_orientation']:
+                _validate_joint(state, info, window, backend)
+            _diagnostics(state, info, cfg, backend)
             if verbose:
                 log = info['voxel']
                 logging.info('Grain %s voxel %s, stop %s, step %s, held error affine %s voxel %s', gid,
                              log['status'], log['stop_reason'], log.get('best_iteration'),
                              log.get('affine_held'), log.get('held_after'))
+                logging.info('Grain %s selected %s, orientation %s, held profiles improved %s',
+                             gid, info.get('stage') if info['strain_accepted'] else 'original',
+                             info.get('orientation', {}).get('status', 'disabled'),
+                             info.get('validation', {}).get('improved_fraction'))
         results[gid] = info
         if verbose:
             logging.info('Grain %s shape %s, strain %s, stop %s, best iteration %s',

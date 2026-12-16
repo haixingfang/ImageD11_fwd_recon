@@ -10,6 +10,9 @@ __email__ = 'haixingfang868@gmail.com'
 
 
 _SOURCE = r"""
+#ifndef NCOMP
+#define NCOMP 6
+#endif
 #ifndef __CUDACC_RTC__
 #include <math.h>
 #endif
@@ -31,7 +34,8 @@ __global__ void project(int count, const double *events, const int *ids,
                         double *jac, int derivative, int *error) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=count) return;
-    const double *e=events+10LL*i, *a=inv+9LL*ids[i], *det=p+9;
+    const double *e=events+10LL*i, *det=p+9;
+    const double *a=inv+9LL*ids[i]*(NCOMP==9 && derivative ? 10 : 1);
     double g[3], q[3];
     for(int j=0;j<3;j++) g[j]=dot3(a+3*j,e);
     for(int j=0;j<3;j++) q[j]=dot3(p+3*j,g);
@@ -55,12 +59,18 @@ __global__ void project(int count, const double *events, const int *ids,
     out[2]=p[22]+p[24]*column(det+1,hit);
     out[3]=p[23]+p[25]*column(det+2,hit);
     if(!derivative) return;
+#if NCOMP == 6
     const int ii[6]={0,1,2,0,0,1}, jj[6]={0,1,2,1,2,2};
-    for(int k=0;k<6;k++) {
-        int l=ii[k], m=jj[k];
+#endif
+    for(int k=0;k<NCOMP;k++) {
         double dg[3], dq[3];
+#if NCOMP == 9
+        for(int j=0;j<3;j++) dg[j]=dot3(a+9*(k+1)+3*j,e);
+#else
+        int l=ii[k], m=jj[k];
         for(int j=0;j<3;j++)
             dg[j]=-a[3*j+l]*g[m]-(l==m ? 0. : a[3*j+m]*g[l]);
+#endif
         for(int j=0;j<3;j++) dq[j]=dot3(p+3*j,dg);
         double dt=-lambda*dot3(q,dq), da=(c*dq[0]-s*dq[1]-dt)/trans;
         double dm=(-e[6]*c+e[7]*s)*da;
@@ -69,11 +79,11 @@ __global__ void project(int count, const double *events, const int *ids,
                      dist*lambda*dq[2]};
         double factor=column(det,d)/denom;
         for(int j=0;j<3;j++) d[j]-=factor*ray[j];
-        double *grad=jac+24LL*i+k;
+        double *grad=jac+4LL*NCOMP*i+k;
         grad[0]=1000.*dm;
-        grad[6]=rad*da;
-        grad[12]=p[24]*column(det+1,d);
-        grad[18]=p[25]*column(det+2,d);
+        grad[NCOMP]=rad*da;
+        grad[2*NCOMP]=p[24]*column(det+1,d);
+        grad[3*NCOMP]=p[25]*column(det+2,d);
     }
 }
 
@@ -87,7 +97,7 @@ __global__ void profiles(int start, int n, int terms, int adjoint,
     if(row>=n) return;
     int i=start+row;
     const double *o=obs+4LL*i;
-    double value=0., local_grad[6];
+    double value=0., local_grad[NCOMP];
     double weight=1.;
     if(weighted && terms) weight=root[i];
     if(terms) {
@@ -119,14 +129,14 @@ __global__ void profiles(int start, int n, int terms, int adjoint,
         double amp=occupancy[v]*beam;
         if(!adjoint) value+=amp*rock;
         if(terms || adjoint>=2) {
-            for(int k=0;k<6;k++) {
-                const double *d=jac+24LL*j+k;
-                double local=amp*(rock*(t/p[0]*d[0]+f/p[2]*d[12]+s/p[3]*d[18])+slope*d[6]);
-                if(adjoint==2) value+=local*gradient[6LL*v+k];
-                else if(adjoint==3) atomicAdd(gradient+6LL*v+k,local*values[i]);
+            for(int k=0;k<NCOMP;k++) {
+                const double *d=jac+4LL*NCOMP*j+k;
+                double local=amp*(rock*(t/p[0]*d[0]+f/p[2]*d[2*NCOMP]+s/p[3]*d[3*NCOMP])+slope*d[NCOMP]);
+                if(adjoint==2) value+=local*gradient[1LL*NCOMP*v+k];
+                else if(adjoint==3) atomicAdd(gradient+1LL*NCOMP*v+k,local*values[i]);
                 else if(adjoint==4) {
                     local_grad[k]=local;
-                    for(int l=0;l<=k;l++) atomicAdd(gradient+36LL*v+6*k+l,values[i]*local*local_grad[l]);
+                    for(int l=0;l<=k;l++) atomicAdd(gradient+(1LL*NCOMP*v+k)*NCOMP+l,values[i]*local*local_grad[l]);
                 } else {
                     for(int m=0;m<terms;m++) {
                         double b=basis[v*terms+m];
@@ -165,7 +175,7 @@ __global__ void gram(int n, int dim, const double *matrix, const int *ranges, do
 class DeviceProfiles(object):
     """Own one grain's event, observation and bounded Jacobian work buffers."""
 
-    def __init__(self, data, basis):
+    def __init__(self, data, basis, width=6):
         try:
             import pycuda.driver as cuda
             import pycuda.autoinit
@@ -175,7 +185,8 @@ class DeviceProfiles(object):
         if cuda.Context.get_device().compute_capability() < (6, 0):
             raise RuntimeError('Double precision occupancy accumulation requires compute capability >= 6.0')
         self.cuda = cuda
-        self.module = SourceModule(_SOURCE)
+        self.width = width
+        self.module = SourceModule('#define NCOMP {}\n'.format(width) + _SOURCE)
         self.project = self.module.get_function('project')
         self.profile = self.module.get_function('profiles')
         self.gram = self.module.get_function('gram')
@@ -184,7 +195,7 @@ class DeviceProfiles(object):
         self.terms = basis.shape[1]
         self.dim = self.terms*6 + 3
         self.buffers = {}
-        # Coordinates and six derivatives stay resident. Tile the much wider
+        # Coordinates and local derivatives stay resident. Tile the much wider
         # per-pixel Jacobian and its small reflection Gram matrices.
         free = int(cuda.mem_get_info()[0]*0.8)
         arrays = dict((k, data[k]) for k in ('events', 'ids', 'geom', 'obs', 'initial',
@@ -194,8 +205,9 @@ class DeviceProfiles(object):
         self.weighted = np.int32('root' in data)
         if self.weighted:
             arrays['root'] = data['root']
-        sizes = dict(coords=4*self.ne, jac=24*self.ne, values=self.no, inv=9*len(basis),
-                     occupancy=len(basis), gradient=36*len(basis), error=1)
+        sizes = dict(coords=4*self.ne, jac=4*width*self.ne, values=self.no,
+                     inv=(90 if width == 9 else 9)*self.nv,
+                     occupancy=self.nv, gradient=width**2*self.nv, error=1)
         available = free - sum(a.nbytes for a in arrays.values()) - 8*sum(sizes.values())
         self.tile = min(self.no, 131072, available//(16*self.dim))
         self.groups = min(len(self.cuts)-1, 256, available//(16*(self.dim**2+1)))
@@ -229,14 +241,14 @@ class DeviceProfiles(object):
             raise ValueError('Invalid diffraction projection on GPU')
 
     def linearize(self, inverse, occupancy):
-        """Cache the four-by-six derivatives per event for the inner CG loop."""
+        """Cache the event derivatives for the inner CG loop."""
         self._project(inverse, occupancy, True)
         return self.product(0, None)
 
     def product(self, mode, vector):
         """Apply a voxel operator with resident event derivatives and bounded output."""
         b, cuda = self.buffers, self.cuda
-        size = (36 if mode == 4 else 6)*self.nv
+        size = (self.width**2 if mode == 4 else self.width)*self.nv
         if mode == 2:
             cuda.memcpy_htod(b['gradient'], np.ascontiguousarray(vector, dtype=float))
         elif mode >= 3:
