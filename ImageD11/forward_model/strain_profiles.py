@@ -262,6 +262,14 @@ def _skew(v):
     return np.cross(np.eye(3), v[:, None, :])
 
 
+def rotation_matrices(phi):
+    """Convert sample-frame rotation vectors in radians to rotation matrices."""
+    rotation = Rotation.from_rotvec(phi)
+    if hasattr(rotation, 'as_matrix'):
+        return rotation.as_matrix()
+    return rotation.as_dcm()  # SciPy 1.2 on Python 2.7
+
+
 def transform(field, derivative=False):
     """Return A = (I+E)^-1 R for six strains and optional rotation vector in radians.
 
@@ -274,23 +282,23 @@ def transform(field, derivative=False):
     if field.shape[1] != 9:
         raise ValueError('Expected six strain or nine joint components')
     phi = field[:, 6:]
-    rotation = Rotation.from_rotvec(phi).as_matrix()
-    matrix = inv @ rotation
+    rotation = rotation_matrices(phi)
+    matrix = np.matmul(inv, rotation)
     if not derivative:
         return matrix
     out = np.empty((len(field), 10, 3, 3))
     out[:, 0] = matrix
     for k, component in enumerate(tensors(np.eye(6))):
-        out[:, k+1] = -inv @ component @ matrix
+        out[:, k+1] = np.matmul(np.matmul(-inv, component), matrix)
     # dR = [J_left(phi) dphi]x R. Avoid cancellation near zero rotation.
     theta = np.linalg.norm(phi, axis=1)
     b = np.full_like(theta, 1./6.)
     np.divide(theta-np.sin(theta), theta**3, out=b, where=theta > 1.e-4)
     skew = _skew(phi)
     a = 0.5*np.sinc(theta/(2.*np.pi))**2
-    left = np.eye(3) + a[:, None, None]*skew + b[:, None, None]*(skew @ skew)
+    left = np.eye(3) + a[:, None, None]*skew + b[:, None, None]*np.matmul(skew, skew)
     for k in range(3):
-        out[:, 7+k] = inv @ _skew(left[:, :, k]) @ rotation
+        out[:, 7+k] = np.matmul(np.matmul(inv, _skew(left[:, :, k])), rotation)
     return out
 
 

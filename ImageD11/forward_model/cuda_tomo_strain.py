@@ -983,7 +983,7 @@ def _original_strain(DS, B0, ids):
     missing = (labels >= 0) & ~np.isfinite(eps).all(axis=(-2, -1))
     if 'eps_crystal' in DS and missing.any():
         u = DS['U'][missing]
-        eps[missing] = u @ DS['eps_crystal'][missing] @ u.swapaxes(-1, -2)
+        eps[missing] = np.matmul(np.matmul(u, DS['eps_crystal'][missing]), u.swapaxes(-1, -2))
         missing &= ~np.isfinite(eps).all(axis=(-2, -1))
 
     # B0 belongs only to the selected phase, including its unselected grains.
@@ -1001,15 +1001,15 @@ def _original_strain(DS, B0, ids):
             valid &= np.isfinite(DS['U']).all(axis=(-2, -1))
         matrices = np.asarray(DS[key][valid], dtype=float)
         if key == 'B':
-            matrices = DS['U'][valid] @ matrices
+            matrices = np.matmul(DS['U'][valid], matrices)
         good = np.linalg.det(matrices) > 0.
         if not good.any():
             continue
         ubi = matrices[good] if key == 'UBI' else np.linalg.inv(matrices[good])
         # Same left stretch as TensorMap.eps_sample, with the supplied reference B0.
-        rotation, stretch, _ = np.linalg.svd(ubi.swapaxes(-1, -2) @ np.asarray(B0).T)
+        rotation, stretch, _ = np.linalg.svd(np.matmul(ubi.swapaxes(-1, -2), np.asarray(B0).T))
         sites = tuple(np.argwhere(valid)[good].T)
-        eps[sites] = (rotation * stretch[:, None, :]) @ rotation.swapaxes(-1, -2) - np.eye(3)
+        eps[sites] = np.matmul(rotation * stretch[:, None, :], rotation.swapaxes(-1, -2)) - np.eye(3)
         missing[sites] = False
     return eps
 
@@ -1048,13 +1048,13 @@ def _output(DS, states, results, pairs, provisional=False):
             continue
         inside = state['inside']
         field = state['field']
-        ub = profiles.transform(field) @ grain['UB']
+        ub = np.matmul(profiles.transform(field), grain['UB'])
         eps = profiles.tensors(field)
         mask = tuple(grain['indices_zyx'][inside].T)
         rotation = grain['U']
         if field.shape[1] == 9:
             phi = field[:, 6:]
-            rotation = profiles.Rotation.from_rotvec(phi).as_matrix() @ rotation
+            rotation = np.matmul(profiles.rotation_matrices(phi), rotation)
             if out['U'] is DS['U']:
                 out['U'] = np.array(DS['U'], dtype=float, copy=True)
                 for key in ('ipf_x', 'ipf_y', 'ipf_z', 'euler', 'Rod', 'eps_crystal'):
