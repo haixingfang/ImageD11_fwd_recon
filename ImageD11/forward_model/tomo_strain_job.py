@@ -181,7 +181,10 @@ class run_tomo_strain(object):
         if missing:
             raise ValueError('Missing DS fields {}'.format(missing))
         options = dict(self.args)
-        inspect.getcallargs(refine_grainmap_strain, DS=ds, sparse_cuda_dict=None, **options)
+        bound = inspect.getcallargs(refine_grainmap_strain, DS=ds, sparse_cuda_dict=None, **options)
+        if options.get('merge_options') is not None:
+            from ImageD11.forward_model.sparse_pixel_merge import affine_schedule
+            affine_schedule(bound['merge_options'], bound['max_outer'])
         _positive_vector(options['sigma'], 4, 'sigma')
         _positive_vector(options['window'], 3, 'window')
         if not 0 < options['max_strain'] < 1./3.:
