@@ -17,6 +17,9 @@ def settings(options):
     """Validate opt-in control settings without changing legacy voxel defaults."""
     options = dict(options)
     spacing = np.asarray(options.pop('control_spacing'))
+    test_every = options.pop('test_every', None)
+    if test_every is not None and (not isinstance(test_every, (int, np.integer)) or test_every < 2):
+        raise ValueError('test_every must be an integer >= 2')
     radial = options.pop('radial_iterations', 3)
     damping = options.pop('control_damping', 0.01)
     boundary = options.pop('control_boundary_deg', None)
@@ -31,7 +34,7 @@ def settings(options):
         raise ValueError('control_boundary_deg needs a positive angle, sigma_deg and symmetry')
     cfg = voxel.settings(options)
     cfg.update(control_spacing=tuple(int(x) for x in spacing), radial_iterations=int(radial),
-               control_damping=float(damping), control_boundary_deg=boundary)
+               control_damping=float(damping), control_boundary_deg=boundary, test_every=test_every)
     return cfg
 
 
@@ -65,6 +68,15 @@ def control_basis(indices, active, edges, spacing):
     row, col = np.nonzero(weights)
     unique, compact = np.unique(nodes[row, col], return_inverse=True)
     return csr_matrix((weights[row, col], (ids[row], compact.ravel())), shape=(n, len(unique)))
+
+
+def control_edges(grain, cfg):
+    """Keep control interpolation and regularization within the same domains."""
+    a, b, weight = voxel.build_voxel_neighbors(grain, cfg)
+    if cfg['control_boundary_deg'] is not None:
+        threshold = np.exp(-0.5*(cfg['control_boundary_deg']/cfg['sigma_deg'])**2)
+        weight = np.where(weight >= threshold, weight, 0.)
+    return a, b, weight
 
 
 def _penalty(edges, quality, cfg, bound, width):
@@ -231,11 +243,7 @@ def fit_level(state, base, spacing, cfg, context, log, joint=False):
         if not quality['active'].any():
             return None, 'no_support'
         trial['quality'] = quality
-        edges = voxel.build_voxel_neighbors(state['grain'], cfg)
-        if cfg['control_boundary_deg'] is not None:
-            a, b, weight = edges
-            threshold = np.exp(-0.5*(cfg['control_boundary_deg']/cfg['sigma_deg'])**2)
-            edges = a, b, np.where(weight >= threshold, weight, 0.)
+        edges = control_edges(state['grain'], cfg)
         basis = control_basis(state['grain']['indices_zyx'], quality['active'], edges, spacing)
         penalty, diag = _penalty(edges, quality, cfg, context['bound'], model.width)
         phases = [('joint', cfg['orientation_iterations'])] if joint else [('intensity', cfg['iterations'])]
