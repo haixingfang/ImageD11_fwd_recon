@@ -13,6 +13,7 @@ from ImageD11.forward_model import cuda_tomo_refinement as morphology
 from ImageD11.forward_model import strain_profiles as profiles
 from ImageD11.forward_model import sparse_pixel_merge as merge
 from ImageD11.forward_model import cuda_voxel_strain as voxel
+from ImageD11.forward_model import strain_controls as controls
 from ImageD11.forward_model.tomo_strain_job import run_tomo_strain, read_tomo_strain_result
 
 __author__ = 'Haixing Fang'
@@ -574,7 +575,8 @@ def _baseline(state, config, window, backend):
             state['status'] = reason
             return
         data['rays'] = _rays(data)
-        del data['raw']
+        if key != 'fixed' or not state.get('radial_start'):
+            del data['raw']
         state[key] = data
     train, held = state['fixed'], state['held_data']
     before, shape = _scores(state, train, backend, state['zero'], state['original'])
@@ -836,6 +838,101 @@ def _voxel_pass(states, cfg, config, window, backend, bound, relaxation, retries
         completed = index
         if checkpoint is not None:
             checkpoint(work, index)
+    return completed
+
+
+def _validate_control(state, trial, info, level, window, backend, joint):
+    """Keep the previous solution intact until both raw profile scores improve."""
+    log = info['voxel']
+    if trial is None:
+        level['status'] = level['stop_reason']
+        return
+    weights = state['occupancy']
+    trial['best_score'] = _scores(trial, trial['fixed'], backend, trial['field'], weights)[0]
+    score = _assess(trial, weights, window, backend)
+    level.update(score)
+    if score['status'] != 'ok':
+        return
+    if score['train_after'] >= log['train_after']:
+        level['status'] = 'training_not_improved'
+        return
+    if score['held_after'] >= log['held_after']:
+        level['status'] = 'validation_not_improved'
+        return
+    candidate = _snapshot(state, trial['field'][:, :6], weights, state['coefficients'])
+    if joint:
+        info['strain_only'] = state['field']
+        candidate['rotation_rad'] = trial['field'][:, 6:]
+    state.update(field=trial['field'], coords=trial['coords'], best_score=trial['best_score'])
+    level['accepted'] = True
+    stage = 'joint' if joint else 'control'
+    info.update(stage=stage, strain_status='ok', strain_accepted=True, candidate=candidate,
+                stop_reason=stage+'_validated', **score)
+    log.update(status='ok', selected_spacing=level['spacing'], best_iteration=level['iteration'],
+               train_after=score['train_after'], held_after=score['held_after'])
+
+
+def _control_pass(states, results, cfg, window, backend, bound, retries, verbose, checkpoint):
+    """Freeze the published shape. Accept levels per grain on fixed raw Friedel profiles."""
+    context = dict(window=window, bound=bound, backend=backend, retries=retries, verbose=verbose,
+                   coordinates=_coordinates, shifts=_shifts, log_step=_log_step)
+    pending = {}
+    for state in states:
+        gid = state['gid']
+        info = results[gid] = _report(state, window, backend)
+        log = info['voxel'] = dict(method='control', history=[], levels={}, status='not_ready',
+                                   stop_reason='not_ready', best_iteration=None)
+        if cfg['refine_orientation']:
+            info['orientation'] = dict(status='strain_not_stable')
+        state.pop('train', None)
+        if not state.get('voxel_ready'):
+            if 'fixed' in state:
+                state['fixed'].pop('raw', None)
+            continue
+        weights = state['occupancy']
+        train, held = [_scores(state, state[key], backend, state['field'], weights)[0]
+                       for key in ('fixed', 'held_data')]
+        log.update(affine_train=train, affine_held=held, train_after=train, held_after=held)
+        pending[gid] = state['field']
+    completed = 0
+    levels = [(spacing, False) for spacing in cfg['control_spacing']]
+    if cfg['refine_orientation']:
+        levels.append((cfg['control_spacing'][-1], True))
+    for index, (spacing, joint) in enumerate(levels):
+        if not pending:
+            break
+        attempted = False
+        for state in states:
+            gid = state['gid']
+            if gid not in pending:
+                continue
+            info = results[gid]
+            log = info['voxel']
+            if index+1 < len(cfg['control_spacing']):
+                extent = np.ptp(state['grain']['indices_zyx'][:, 1:], axis=0).max()
+                if cfg['control_spacing'][index+1] >= extent:
+                    continue
+            attempted = True
+            trial, reason = controls.fit_level(state, pending[gid], spacing, cfg, context, log, joint)
+            state['fixed'].pop('raw', None)
+            level = dict(spacing=spacing, stop_reason=reason, accepted=False, iteration=len(log['history']))
+            if joint:
+                info['orientation'] = level
+                level.update(strain_train=log['train_after'], strain_held=log['held_after'])
+            else:
+                log['levels'][str(spacing)] = level
+                log['stop_reason'] = reason
+            _validate_control(state, trial, info, level, window, backend, joint)
+            if not level['accepted'] or reason != 'plateau':
+                del pending[gid]
+            if log['status'] != 'ok':
+                log['status'] = level['status']
+            if verbose:
+                logging.info('Grain %s spacing %s joint %s decision %s', gid, spacing, joint, level)
+        if attempted:
+            completed += 1
+        if attempted and checkpoint is not None:
+            checkpoint(states, completed)
     return completed
 
 
@@ -1254,6 +1351,15 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
             raw rounds in max_outer. Only raw rounds qualify for convergence,
             final selection and voxel handoff. Held observations are never binned.
         voxel_options: Optional dict. After transition=10 affine rounds allow
+            handoff. Set control_spacing=(16, 8, 4, 2) for the alternative
+            bilinear control grids. Freeze validated shape and pixel assignment,
+            initialize with radial_iterations=3 angular distribution steps
+            (zero disables), then run up to iterations intensity steps per
+            spacing with control_damping=0.01. Only a plateau with improved
+            training and validation scores unlocks a finer level. Optional
+            control_boundary_deg splits disconnected orientation domains
+            using sigma_deg and symmetry. Checkpoints follow each level.
+            Without control_spacing, the original voxel algorithm uses
             strain stability alone to trigger handoff. Fully converged grains
             can qualify earlier. Run iterations=10 voxel steps, freezing shape
             for fixed_iterations=4. anchor=0.001 and smoothness=0.01 penalize
@@ -1322,7 +1428,10 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
         raise ValueError('Select either voxel or subgrain refinement')
     if voxel_options is not None and not voxel_refinement:
         raise ValueError('Set voxel_refinement=True to use voxel_options')
-    cfg = voxel.settings(voxel_options) if voxel_refinement else None
+    control = voxel_options is not None and 'control_spacing' in voxel_options
+    cfg = controls.settings(voxel_options) if control else None
+    if voxel_refinement and not control:
+        cfg = voxel.settings(voxel_options)
     schedule = merge.affine_schedule(merge_options, max_outer)
     if assignment not in ('nearest', 'exclusive', 'confidence') or backend not in ('cpu', 'cuda'):
         raise ValueError('Check assignment and backend')
@@ -1391,6 +1500,8 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
             state['match_sigma'] = sig
         if voxel_refinement:
             state['reopen_fraction'] = cfg['reopen_fraction']
+            if control:
+                state['radial_start'] = cfg['radial_iterations'] > 0
     pairs = _split(states, holdout_every)
     if verbose:
         logging.info('Matching window (um, deg, pixel) %s, assignment %s, clean holdout %s',
@@ -1458,8 +1569,12 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
     if voxel_refinement:
         def checkpoint(work, index):
             _save_tmap(tmap_file, _iteration_map(DS, work), phase_str, cell, B0,
-                       completed+index, 'voxel', keep_iterations)
+                       completed+index, 'control' if control else 'voxel', keep_iterations)
 
+    if control:
+        completed += _control_pass(states, results, cfg, window, backend, max_strain, max_backtracks,
+                                   verbose, checkpoint if tmap_file is not None else None)
+    elif voxel_refinement:
         completed += _voxel_pass(states, cfg, config, window, backend, max_strain, relaxation, max_backtracks,
                                  sparse_cuda_dict, sparse_dty_unit, assignment, reserved, verbose,
                                  checkpoint if tmap_file is not None else None)
@@ -1472,10 +1587,11 @@ def refine_grainmap_strain(dset_file, phase_str, DS, sparse_cuda_dict, y0, sigma
                                      joint_checkpoint if tmap_file is not None else None)
     for state in states:
         gid = state['gid']
-        info = _report(state, window, backend)
+        info = results[gid] if control else _report(state, window, backend)
         if voxel_refinement:
-            _validate_voxel(state, info, window, backend)
-            if cfg['refine_orientation']:
+            if not control:
+                _validate_voxel(state, info, window, backend)
+            if not control and cfg['refine_orientation']:
                 _validate_joint(state, info, window, backend)
             _diagnostics(state, info, cfg, backend)
             if verbose:
