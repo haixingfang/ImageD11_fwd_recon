@@ -1,1 +1,6 @@
 _build/
+api/
+nbgui/
+notes/
+readme.md
+rgb_colors/

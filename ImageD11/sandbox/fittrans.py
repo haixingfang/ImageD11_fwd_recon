@@ -3,7 +3,7 @@ from __future__ import print_function
 
 
 from ImageD11.columnfile import columnfile
-from ImageD11 import transform, parameters, unitcell, grain, gv_general
+from ImageD11 import transform, parameters, unitcell, grain, gv_general, nputils
 import numpy as np, time
 from matplotlib import pylab
 
@@ -79,7 +79,7 @@ def test_XL_to_gv():
     wedge = 0
     chi = 0
     XL = np.ones((15))
-    XL.shape=3,5
+    XL = nputils.reshape_no_copy(XL, 3, 5)
     wavelength = 1.2345
     T = np.array( [0,0,0] )
     gnew = XL_to_gv( omega, wedge, chi, XL, wavelength, T[0],T[1],T[2])
@@ -283,7 +283,7 @@ class fittrans(object):
         if ds is None:
             ds = self.colfile.ds
         diffs = np.ones( self.colfile.nrows, np.float32 )
-        ra    = np.ones( self.colfile.nrows, np.int ) - 2
+        ra    = np.ones( self.colfile.nrows, int ) - 2
         for i in range(len(self.cell.ringds)):
             testdiff = abs( ds - self.cell.ringds[i] )
             msk = testdiff < diffs

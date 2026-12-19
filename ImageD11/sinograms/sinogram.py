@@ -11,7 +11,63 @@ import ImageD11.sinograms.dataset
 import ImageD11.sinograms.properties
 import ImageD11.sinograms.roi_iradon
 import ImageD11.sinograms.geometry
+from ImageD11.refinegrains import lf, polarization
 
+# OPTIONAL structure factor correction for when we build sinograms.
+class StructureFactorCorrection:
+    """hkl lookup + structure factors used to correct peak intensities when
+    building a sinogram. Build once per phase and reuse across grains.
+
+    sf_dense : 3D float array; sf_dense[h - h0, k - k0, l - l0] is the
+               structure-factor scale for that reflection (intensities are
+               divided by this). Entries where valid is False are ignored.
+    valid    : 3D bool array, same shape, True where a reflection is tabulated.
+    hkl_min  : length-3 int (h0, k0, l0) mapped to index (0,0,0).
+    """
+    def __init__(self, sf_dense, valid, hkl_min):
+        self.sf_dense = np.asarray(sf_dense, dtype=float)
+        self.valid = np.asarray(valid, dtype=bool)
+        self.hkl_min = np.asarray(hkl_min, dtype=int)
+
+    def valid_mask(self, hkl):
+        shifted = hkl - self.hkl_min[:, np.newaxis]
+        shape = np.array(self.valid.shape)
+        in_bounds = np.all((shifted >= 0) & (shifted < shape[:, np.newaxis]), axis=0)
+        mask = np.zeros(hkl.shape[1], dtype=bool)
+        mask[in_bounds] = self.valid[
+            shifted[0, in_bounds], shifted[1, in_bounds], shifted[2, in_bounds]
+        ]
+        return mask
+
+    def sf_values(self, hkl):
+        """Structure-factor scale for each peak (shape (N,)); intensities are
+        divided by this. hkl (shape (3, N)) must already be filtered via valid_mask."""
+        shifted = hkl - self.hkl_min[:, np.newaxis]
+        return self.sf_dense[shifted[0], shifted[1], shifted[2]]
+
+    @classmethod
+    def from_cif(cls, cif_path, wavelength, tth_max, min_fraction=1e-3):
+        """X-ray structure factors |F|^2 of every reflection up to tth_max (degrees)
+        at wavelength (Angstrom), computed from a CIF with Dans_Diffraction.
+        The hkl are in the cell of the CIF, which should be the standard setting.
+        Reflections weaker than min_fraction of the strongest are not tabulated
+        (systematic absences and nearly absent ones), so dividing by sf_values
+        stays finite."""
+        import Dans_Diffraction as dif  # optional dependency
+        crystal = dif.Crystal(cif_path)
+        crystal.Scatter.setup_scatter(scattering_type="xray", wavelength_a=wavelength,
+                                      output=False)
+        hkl = np.asarray(crystal.Cell.all_hkl(wavelength_a=wavelength, max_angle=tth_max),
+                         dtype=int)
+        sf = np.asarray(crystal.Scatter.intensity(hkl), dtype=float)
+        hkl_min = hkl.min(axis=0)
+        shape = tuple(hkl.max(axis=0) - hkl_min + 1)
+        sf_dense = np.zeros(shape, dtype=float)
+        valid = np.zeros(shape, dtype=bool)
+        idx = tuple((hkl - hkl_min).T)
+        sf_dense[idx] = sf
+        valid[idx] = sf > min_fraction * sf.max()
+        return cls(sf_dense, valid, hkl_min)
 
 class GrainSinogram:
     """Class to build, hold and reconstruct sinograms of grains for Scanning 3DXRD data"""
@@ -45,129 +101,105 @@ class GrainSinogram:
         self.recon_niter = None
         self.recon_y0 = None
 
-    def prepare_peaks_from_2d(self, cf_2d, grain_label, hkltol=0.25):
-        """Prepare peaks used for sinograms from 2D peaks data
-        Performs greedy assignment of all 2d peaks to each grain"""
 
-        # get all g-vectors from columnfile
-        gv = np.transpose((cf_2d.gx, cf_2d.gy, cf_2d.gz)).astype(float)
-
-        # column to store the grain labels
+    def prepare_peaks_from_2d(self, cf_2d, grain_label, hkltol=0.25, gv=None):
+        """cf_2d is an already spatially-corrected 2D columnfile with geometry.
+        Keeps only the columns the sinogram build needs, to save memory."""
+        if gv is None:
+            gv = np.ascontiguousarray(np.array((cf_2d.gx, cf_2d.gy, cf_2d.gz), dtype=float).T)
         labels = np.zeros(cf_2d.nrows, "i")
-
-        # column to store drlv2 (error in hkl)
         drlv2 = np.ones(cf_2d.nrows, "d")
+        ImageD11.cImageD11.score_and_assign(
+            self.grain.ubi, gv, hkltol, drlv2, labels, grain_label)
+        cols = ("dty", "omega", "gx", "gy", "gz", "eta", "sum_intensity", "tth")
+        self.cf_for_sino = cf_2d.copyrows_cols(labels == grain_label, cols)
+        self.compute_hkl(store=True)   # adds h, k, l; score_and_assign enforced hkltol
 
-        _ = ImageD11.cImageD11.score_and_assign(
-            self.grain.ubi, gv, hkltol, drlv2, labels, grain_label
-        )
 
-        mask_2d = labels == grain_label
-
-        # get needed columns in the flt file from the mask (without creating a full new FLT for this grain)
-        dty = cf_2d.dty[mask_2d]
-        omega = cf_2d.omega[mask_2d]
-        gx = cf_2d.gx[mask_2d]
-        gy = cf_2d.gy[mask_2d]
-        gz = cf_2d.gz[mask_2d]
-        eta = cf_2d.eta[mask_2d]
-        sum_intensity = cf_2d.sum_intensity[mask_2d]
-
-        cf_dict = {
-            "dty": dty,
-            "omega": omega,
-            "gx": gx,
-            "gy": gy,
-            "gz": gz,
-            "eta": eta,
-            "sum_intensity": sum_intensity,
-        }
-
-        grain_flt = ImageD11.columnfile.colfile_from_dict(cf_dict)
-
-        self.cf_for_sino = grain_flt
-
-    def prepare_peaks_from_4d(self, cf_4d, gord, inds, grain_label, hkltol=0.25):
-        """Prepares peaks used for sinograms from 4D peaks data.
-        cf_4d should contain grain assignments
-        grain_label should be the label for this grain"""
-        # fail if not already assigned
+    def prepare_peaks_from_4d(self, cf_4d, gord, inds, grain_label, spatial_corrector, hkltol=0.25):
+        """Subset THIS grain's 2D peaks out of ds.pk2d, spatially correct and add
+        geometry on that subset only, then compute/store hkl and apply hkl tolerance.
+        Never materialises a global cf_2d."""
         if "grain_id" not in cf_4d.titles:
             raise ValueError("cf_4d does not contain grain assignments!")
-
-        grain_peaks_2d = gord[inds[grain_label + 1] : inds[grain_label + 2]]
-
-        # Filter the peaks table to the peaks for this grain only
-        p2d = {p: self.ds.pk2d[p][grain_peaks_2d] for p in self.ds.pk2d}
-
-        # Make a spatially corrected columnfile from the filtered peaks table
-        flt = self.ds.get_colfile_from_peaks_dict(peaks_dict=p2d)
-        # Make sure the columnfile has the correct geometry and phase
+        idx = gord[inds[grain_label + 1] : inds[grain_label + 2]]
+        p2d = {p: self.ds.pk2d[p][idx] for p in self.ds.pk2d}
+        flt = self.ds.get_colfile_from_peaks_dict(p2d, spatial_corrector)
         flt.parameters = cf_4d.parameters
         flt.updateGeometry()
-
-        # Filter the columnfile by hkl tol
-        hkl_real = np.dot(
-            self.grain.ubi, (flt.gx, flt.gy, flt.gz)
-        )  # calculate hkl of all assigned peaks
-        hkl_int = np.round(hkl_real).astype(int)  # round to nearest integer
-        dh = ((hkl_real - hkl_int) ** 2).sum(axis=0)  # calculate square of difference
-
-        flt.filter(
-            dh < hkltol * hkltol
-        )  # filter all assigned peaks to be less than hkltol squared
-
         self.cf_for_sino = flt
+        hkl_real, hkl_int = self.compute_hkl(store=True)
+        self.filter_hkltol(hkltol, hkl_real, hkl_int)
 
-    def build_sinogram(self, columns=("omega",)):
-        """
-        Computes sinogram for this grain using all peaks in self.cf_for_sino
+    def compute_hkl(self, store=True):
+        """Integer hkl for self.cf_for_sino from grain.ubi. Returns (hkl_real, hkl_int),
+        both (3, N). If store, writes integer 'h','k','l' columns."""
+        cf = self.cf_for_sino
+        hkl_real = np.dot(self.grain.ubi, (cf.gx, cf.gy, cf.gz))
+        hkl_int = np.round(hkl_real).astype(int)
+        if store:
+            cf.addcolumn(hkl_int[0], "h")
+            cf.addcolumn(hkl_int[1], "k")
+            cf.addcolumn(hkl_int[2], "l")
+        return hkl_real, hkl_int
 
-        columns = list of columns to produce sinograms of intensity*value
-                for example: "ds", "eta", "omega", etc
-        """
+    def filter_hkltol(self, hkltol=0.25, hkl_real=None, hkl_int=None):
+        """Drop peaks whose g-vector is > hkltol from an integer hkl."""
+        cf = self.cf_for_sino
+        if hkl_real is None:
+            hkl_real, hkl_int = self.compute_hkl(store=False)
+        dh2 = ((hkl_real - hkl_int) ** 2).sum(axis=0)
+        cf.filter(dh2 < hkltol * hkltol)
+
+    def filter_valid_hkls(self, sf_correction):
+        """Drop peaks whose integer hkl is not tabulated in sf_correction.
+        Needs h,k,l columns (prepare_peaks_* / compute_hkl provides them)."""
+        cf = self.cf_for_sino
+        cf.filter(sf_correction.valid_mask(np.array((cf.h, cf.k, cf.l))))
+
+    def compute_corrected_intensity(self, out_column="corr_sum_intensity",
+                                    in_column="sum_intensity",
+                                    sf_correction=None, apply_lf_pol=True):
+        """Write a corrected-intensity column and return its name.
+        correction = lf/pol (needs tth,eta) and/or 1/structure-factor (needs every hkl
+        tabulated -- run filter_valid_hkls first)."""
+        cf = self.cf_for_sino
+        corr = np.ones(cf.nrows, "d")
+        if apply_lf_pol:
+            corr *= lf(cf.tth, cf.eta)
+            corr /= polarization(cf.tth, cf.eta)
+        if sf_correction is not None:
+            corr /= sf_correction.sf_values(np.array((cf.h, cf.k, cf.l)))
+        cf.addcolumn(cf[in_column] * corr, out_column)
+        return out_column
+    
+    def build_sinogram(self, columns=("omega",), intensity_column="sum_intensity",
+                       normalise=True):
+        """Build the sinogram from self.cf_for_sino. Assumes preparation is done:
+        'h','k','l' columns exist, any hkl/validity filtering already applied, and the
+        signal lives in intensity_column. normalise divides each projection row by its max
+        (original default); pass False to keep a corrected intensity scale."""
+        cf = self.cf_for_sino
         for a in columns:
-            assert a in self.cf_for_sino.titles
+            assert a in cf.titles
         assert "omega" in columns
-
-        NY = len(self.ds.ybincens)  # number of y translations
-        iy = np.round(
-            (self.cf_for_sino.dty - self.ds.ybincens[0])
-            / (self.ds.ybincens[1] - self.ds.ybincens[0])
-        ).astype(
-            int
-        )  # flt column for y translation index
-
-        hkl = np.round(
-            np.dot(
-                self.grain.ubi,
-                (self.cf_for_sino.gx, self.cf_for_sino.gy, self.cf_for_sino.gz),
-            )
-        ).astype(int)
-        etasigns = np.sign(self.cf_for_sino.eta)
-
-        # The problem is to assign each spot to a place in the sinogram
-        hklmin = hkl.min(axis=1)  # Get minimum integer hkl (e.g -10, -9, -10)
-        dh = hkl - hklmin[:, np.newaxis]  # subtract minimum hkl from all integer hkls
-        de = (etasigns.astype(int) + 1) // 2  # something signs related
-        #   4D array of h,k,l,+/-
-        # pkmsk is whether a peak has been observed with this HKL or not
-        pkmsk = np.zeros(
-            list(dh.max(axis=1) + 1)
-            + [
-                2,
-            ],
-            int,
-        )  # make zeros-array the size of (max dh +1) and add another axis of length 2
-        pkmsk[dh[0], dh[1], dh[2], de] = 1  # we found these HKLs for this grain
-        #   sinogram row to hit
-        pkrow = np.cumsum(pkmsk.ravel()).reshape(pkmsk.shape) - 1  #
-        # counting where we hit an HKL position with a found peak
-        # e.g (-10, -9, -10) didn't get hit, but the next one did, so increment
-        #
-        # found peak indexes into the pkmsk array
+        assert intensity_column in cf.titles
+        for c in "hkl":
+            assert c in cf.titles, "call compute_hkl() / prepare_peaks_* first"
+    
+        hkl = np.array((cf.h, cf.k, cf.l))
+        NY = len(self.ds.ybincens)
+        iy = np.round((cf.dty - self.ds.ybincens[0])
+                      / (self.ds.ybincens[1] - self.ds.ybincens[0])).astype(int)
+        etasigns = np.sign(cf.eta)
+    
+        hklmin = hkl.min(axis=1)
+        dh = hkl - hklmin[:, np.newaxis]
+        de = (etasigns.astype(int) + 1) // 2
+        pkmsk = np.zeros(list(dh.max(axis=1) + 1) + [2], int)
+        pkmsk[dh[0], dh[1], dh[2], de] = 1
+        pkrow = np.cumsum(pkmsk.ravel()).reshape(pkmsk.shape) - 1
         pkhkle = np.arange(np.prod(pkmsk.shape), dtype=int)[pkmsk.flat == 1]
-        # hkl indices (transpose for 3,N versus N,3)
         pkindices = np.array(np.unravel_index(pkhkle, pkmsk.shape))
         pkindices[:3] += hklmin[:, np.newaxis]
         npks = pkmsk.sum()
@@ -175,44 +207,46 @@ class GrainSinogram:
         sino = np.zeros((npks, NY), "f")
         hits = np.zeros((npks, NY), "f")
         adr = (destRow * NY + iy).astype("q")
-        # Just accumulate
-        sig = self.cf_for_sino.sum_intensity.astype("f")
+    
+        sig = cf[intensity_column].astype("f")
         ImageD11.cImageD11.put_incr64(sino, adr, sig)
         ImageD11.cImageD11.put_incr64(hits, adr, np.ones(len(de), dtype="f"))
-        # intensity weighted sums
+    
         angs = {}
         for name in columns:
-            if name == "sum_intensity":
+            if name == intensity_column:
                 continue
             angs[name] = np.zeros((npks, NY), "f")
-            ImageD11.cImageD11.put_incr64(
-                angs[name], adr, (self.cf_for_sino[name] * sig).astype("f")
-            )
+            ImageD11.cImageD11.put_incr64(angs[name], adr, (cf[name] * sig).astype("f"))
         sinoangles = angs["omega"].sum(axis=1) / sino.sum(axis=1)
-        # Normalise:
-        self.proj_scale = sino.max(axis=1)
-        self.sino = sino / self.proj_scale[:, np.newaxis]
-        # Sort (cosmetic):
+    
+        if normalise:
+            self.proj_scale = sino.max(axis=1)
+            self.sino = sino / self.proj_scale[:, np.newaxis]
+        else:
+            self.proj_scale = np.ones(npks, "f")
+            self.sino = sino
+    
         order = np.lexsort((np.arange(npks), sinoangles))
         self.sinoangles = sinoangles[order]
         self.ssino = self.sino[order].T
         self.proj_scale = self.proj_scale[order]
         if len(columns) > 1:
             self.angle_wt_sinos = {
-                name: angs[name][order].T for name in columns if name != "sum_intensity"
-            }
-            if "sum_intensity" in columns:
-                self.angle_wt_sinos["sum_intensity"] = sino[order].T
+                name: angs[name][order].T for name in columns if name != intensity_column}
+            if intensity_column in columns:
+                self.angle_wt_sinos[intensity_column] = sino[order].T
         self.hits = hits
-        self.hkle = pkindices[:, order]  # dims are [ (h,k,l,sign(eta)) , nprojections ]
+        self.hkle = pkindices[:, order]
 
-    def update_lab_position_from_peaks(self, cf_4d, grain_label):
+
+    def update_lab_position_from_peaks(self, cf_4d, grain_label, y0_guess):
         """Updates translation of self.grain using peaks in assigned 4D colfile.
         Also updates self.recon_y0 with centre"""
         mask_4d = cf_4d.grain_id == grain_label
         omega = cf_4d.omega[mask_4d]
         dty = cf_4d.dty[mask_4d]
-        sx, sy, y0 = ImageD11.sinograms.geometry.sx_sy_y0_from_dty_omega(dty, omega)
+        sx, sy, y0 = ImageD11.sinograms.geometry.sx_sy_y0_from_dty_omega(dty, omega, y0_guess)
         self.grain.translation = np.array([sx, sy, 0])
         self.recon_y0 = y0
 
@@ -233,7 +267,8 @@ class GrainSinogram:
 
     def correct_halfmask(self):
         """Applies halfmask correction to sinogram"""
-        self.ssino = ImageD11.sinograms.roi_iradon.apply_halfmask_to_sino(self.ssino)
+        self.ssino = ImageD11.sinograms.roi_iradon.apply_halfmask_to_sino(
+            self.ssino, real_mask=getattr(self.ds, "ybin_real_mask", None))
 
     def correct_ring_current(self, is_half_scan=False, min_ring_current_frac=0.5):
         """Corrects each row of the sinogram to the ring current of the corresponding scan"""
@@ -315,17 +350,34 @@ class GrainSinogram:
         if method == "iradon":
             recon_function = ImageD11.sinograms.roi_iradon.run_iradon
         elif method == "mlem":
-            # MLEM has niter as an extra argument
             recon_function = ImageD11.sinograms.roi_iradon.run_mlem
-            # Overwrite the default argument if self.recon_niter is set
-            if self.recon_niter is not None and "niter" not in extra_args:
-                extra_args["niter"] = self.recon_niter
             # TODO: We should think about default reconstruction arguments in more detail
             # At the moment, we could pass None for pad or shift etc to recon_function if they are not manually set, which seems dangerous
             # Do we check for None at the start of this function?
             # Or do we initialise them to sensible default values inside __init__?
+            
         elif method == "astra":
             recon_function = run_astra
+        # mlem and astra iterate: self.recon_niter overrides their default niter
+        if method != "iradon" and self.recon_niter is not None and "niter" not in extra_args:
+            extra_args["niter"] = self.recon_niter
+
+        # These two are properties of the sinogram and of the finished
+        # reconstruction, not of the backend, so handle them here rather than
+        # inside each run_* function. Previously only iradon and mlem accepted
+        # them, and passing them with method="astra" raised TypeError.
+        apply_halfmask = extra_args.pop("apply_halfmask", False)
+        mask_central_zingers = extra_args.pop("mask_central_zingers", False)
+        central_mask_radius = extra_args.pop("central_mask_radius", 25)
+
+        if apply_halfmask:
+            axis_row = None
+            if self.recon_shift is not None:
+                axis_row = sino.shape[0] // 2 - self.recon_shift
+            sino = ImageD11.sinograms.roi_iradon.apply_halfmask_to_sino(
+                sino, axis_row=axis_row,
+                real_mask=getattr(self.ds, "ybin_real_mask", None))
+        
         recon = recon_function(
             sino=sino,
             angles=angles,
@@ -335,6 +387,10 @@ class GrainSinogram:
             mask=self.recon_mask,
             **extra_args
         )
+
+        if mask_central_zingers:
+            recon = ImageD11.sinograms.roi_iradon.correct_recon_central_zingers(
+                recon, radius=central_mask_radius)
 
         self.recons[method] = recon
         return recon
@@ -437,6 +493,41 @@ class GrainSinogram:
         return grainsino_obj
 
 
+from scipy.ndimage import shift as ndi_shift
+
+def _astra_geoms(n, pad, angles):
+    """Volume + projection geometry matching roi_iradon's conventions."""
+    import astra
+    N = n + pad                                    # reconstruction size, as in run_iradon
+    (pb, pa), _ = ImageD11.sinograms.roi_iradon._sinogram_pad(n, N)   # same padding iradon uses internally
+    L = n + pb + pa
+    if L % 2 == 0:                                 # odd detector -> centre on integer index
+        pa += 1
+        L += 1
+    # roi_iradon puts the origin on integer index N//2; ASTRA centres the volume on
+    # the origin, i.e. (N-1)/2. Offset the window by half a pixel when N is even.
+    off = 0.5 if N % 2 == 0 else 0.0
+    vol_geom = astra.create_vol_geom(N, N,
+                                     -N / 2.0 - off, N / 2.0 - off,
+                                     -N / 2.0 + off, N / 2.0 + off)
+    proj_geom = astra.create_proj_geom("parallel", 1.0, L, angles)
+    return vol_geom, proj_geom, (pb, pa)
+
+def shift_sinogram(sino, shift_amount, order=1):
+    """
+    Shift a sinogram along dty by a possibly non-integer
+    amount, equivalent to astra.functions.geom_postalignment(proj_geom, shift).
+    """
+    if shift_amount == 0:
+        return sino
+    return ndi_shift(
+        sino,
+        shift=(shift_amount, 0),   # shift along dty axis only, not angles
+        order=order,               # linear spline interpolation for sub-pixel accuracy
+        mode="constant",
+        cval=0.0,
+    )
+
 def run_astra(
     sino,
     angles,
@@ -446,65 +537,75 @@ def run_astra(
     niter=100,
     astra_method="SIRT_CUDA",
     workers=None,
+    min_constraint=0,
+    max_constraint=None,
 ):
     import astra
-
     angles = np.radians(angles)
     allowed_methods = [
-        "BP",
-        "SIRT",
-        "BP_CUDA",
-        "FBP_CUDA",
-        "SIRT_CUDA",
-        "SART_CUDA",
-        "CGLS_CUDA",
-        "EM_CUDA",
+        "BP", "FBP", "SIRT",
+        "BP_CUDA", "FBP_CUDA", "SIRT_CUDA", "SART_CUDA", "CGLS_CUDA", "EM_CUDA",
     ]
     if astra_method not in allowed_methods:
         raise ValueError("Unsupported method!")
+
     manual_mask = None
-    if astra_method == "EM_CUDA" and mask is not None:
-        # print("Can't use mask with EM_CUDA method!")
+    if astra_method in ["EM_CUDA", "FBP", "FBP_CUDA", "BP_CUDA"] and mask is not None:
         manual_mask = mask.copy()
         mask = None
 
-    vol_geom = astra.create_vol_geom((sino.shape[0] + pad, sino.shape[0] + pad))
-    proj_geom = astra.create_proj_geom("parallel", 1.0, sino.shape[0], angles)
+    vol_geom, proj_geom, (pb, pa) = _astra_geoms(sino.shape[0], pad, angles)
+    sino = np.pad(sino, ((pb, pa), (0, 0)), mode="constant")
+
     if shift != 0:
-        proj_geom = astra.functions.geom_postalignment(proj_geom, shift)
-    proj_id = proj_data_id = rec_id = mask_id = alg_id = None
-    try:
-        cfg = astra.creators.astra_dict(astra_method)
-        if "CUDA" not in astra_method:
-            proj_id = astra.create_projector("linear", proj_geom, vol_geom)
-            cfg["ProjectorId"] = proj_id
-        proj_data_id = astra.data2d.create("-sino", proj_geom, data=sino.T)
-        initial = 1.0 if astra_method == "EM_CUDA" else 0.0
-        rec_id = astra.data2d.create("-vol", vol_geom, initial)
-        cfg["ProjectionDataId"] = proj_data_id
-        cfg["ReconstructionDataId"] = rec_id
-        cfg["option"] = {}
-        if astra_method != "EM_CUDA":
-            cfg["option"]["MinConstraint"] = 0
-            cfg["option"]["MaxConstraint"] = 1
+        if astra_method == "FBP":       # FBP rejects vec geometries
+            sino = shift_sinogram(sino, shift, order=1)
+        else:
+            proj_geom = astra.functions.geom_postalignment(proj_geom, shift)
+    
+    proj_id = astra.create_projector("linear", proj_geom, vol_geom)
+    proj_data_id = astra.data2d.create("-sino", proj_geom, data=sino.T)
+    if astra_method == "EM_CUDA":
+        # initialise with ones
+        rec_id = astra.data2d.create("-vol", vol_geom, 1.0)
+    else:
+        rec_id = astra.data2d.create("-vol", vol_geom, 0.0)
 
-        if mask is not None:
-            mask_id = astra.data2d.create("-vol", vol_geom, mask)
-            cfg["option"]["ReconstructionMaskId"] = mask_id
+    cfg = astra.creators.astra_dict(astra_method)
 
-        alg_id = astra.algorithm.create(cfg)
-        astra.algorithm.run(alg_id, iterations=niter)
-        recon = astra.data2d.get(rec_id)
-    finally:
-        if alg_id is not None:
-            astra.algorithm.delete(alg_id)
-        for data_id in (mask_id, rec_id, proj_data_id):
-            if data_id is not None:
-                astra.data2d.delete(data_id)
-        if proj_id is not None:
-            astra.projector.delete(proj_id)
+    if "CUDA" not in astra_method:
+        cfg["ProjectorId"] = proj_id
+    cfg["ProjectionDataId"] = proj_data_id
+    cfg["ReconstructionDataId"] = rec_id
+    cfg["option"] = {}
+    if astra_method not in ["EM_CUDA", "FBP"]:
+        # These used to be hard-coded to [0, 1], which silently saturated the
+        # reconstruction whenever the sinogram was not normalised to a peak of 1
+        # (build_sinogram(normalise=False), correct_ring_current). Non-negativity
+        # is kept by default; the upper clamp is now opt-in.
+        if min_constraint is not None:
+            cfg["option"]["MinConstraint"] = min_constraint
+        if max_constraint is not None:
+            cfg["option"]["MaxConstraint"] = max_constraint
 
-    if astra_method == "EM_CUDA" and manual_mask is not None:
+    if mask is not None:
+        mask_id = astra.data2d.create("-vol", vol_geom, mask)
+        cfg["option"]["ReconstructionMaskId"] = mask_id
+
+    alg_id = astra.algorithm.create(cfg)
+    astra.algorithm.run(alg_id, iterations=niter)
+    recon = astra.data2d.get(rec_id)
+
+    # Clean up.
+    astra.algorithm.delete(alg_id)
+    astra.data2d.delete(rec_id)
+    astra.projector.delete(proj_id)
+    astra.data2d.delete(proj_data_id)
+
+    if mask is not None:
+        astra.data2d.delete(mask_id)
+
+    if manual_mask is not None:
         # manually mask
         recon = np.where(manual_mask, recon, 0.0)
 
@@ -905,27 +1006,17 @@ def find_grain_id(spot3d_id, grain_id, spot2d_label, grain_label, order, nthread
                 grain_label[i] = grain_id[pcf]
 
 
-def get_2d_peaks_from_4d_peaks(p2d, cf):
-    """
-    inds is an array which tells you which 2D spots each grain owns
-    the 2D spots are sorted by spot ID
-    inds tells you for each grain were you can find its associated 2D spots"""
-    # Big scary block
-
-    # Ensure cf is sorted by spot3d_id
-    # NOTE: spot3d_id should be spot4d_id, because we have merged into 4D?
+def get_2d_peaks_from_4d_peaks(p2d, cf, return_labels=False):
+    """inds tells you, for each grain, where its 2D spots live in the sorted order.
+    return_labels also returns grain_2d_id: one int per 2D peak giving its grain,
+    a compact selector into p2d you can store once and reuse."""
     assert (np.argsort(cf.spot3d_id) == np.arange(cf.nrows)).all()
-
     numba_order, numba_histo = counting_sort(p2d["spot3d_id"])
-
     grain_2d_id = palloc(p2d["spot3d_id"].shape, np.dtype(int))
-
     cleanid = cf.grain_id.copy()
-
     find_grain_id(cf.spot3d_id, cleanid, p2d["spot3d_id"], grain_2d_id, numba_order)
-
     gord, counts = counting_sort(grain_2d_id)
-
     inds = np.concatenate(((0,), np.cumsum(counts)))
-
+    if return_labels:
+        return gord, inds, grain_2d_id
     return gord, inds

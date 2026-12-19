@@ -113,6 +113,12 @@ class group:
                         if DEBUG: print("adding",c,"to group")
                         self.group.append(c)
 
+    @property
+    def _group_stack(self):
+        if getattr(self, "_gs", None) is None or len(self._gs) != len(self.group):
+            self._gs = np.array(self.group)
+        return self._gs
+
 symcache = {}
 
 def generate_group(*args):
@@ -197,7 +203,9 @@ def hexagonal():
 
 def trigonal():
     """ P321 150 """
-    return generate_group ( "y,-x-y,z", "y,x,-z" )
+    return generate_group ( "-y,x-y,z", "y,x,-z" )
+
+trigonalH = trigonal
 
 def rhombohedralP():
     """ R3 primitive """
@@ -225,8 +233,122 @@ def monoclinic_b():
 def triclinic():
     return generate_group("x, y, z" )
 
+# Generators of the rotations of each Laue class, in the ITA standard setting.
+# A Laue class is these rotations and their products with the inversion.
+# Rotations only: they act on orientations (op.ubi stays right handed).
+laue_generators = {
+    "-1"    : ("x, y, z",),                          # triclinic()
+    "2/m"   : ("-x,y,-z",),                          # monoclinic_b(), unique axis b
+    "mmm"   : ("-x,-y,z", "-x,y,-z"),                # orthorhombic()
+    "4/m"   : ("-y,x,z",),
+    "4/mmm" : ("-y,x,z", "-x,y,-z"),                 # tetragonal()
+    "-3"    : ("-y,x-y,z",),                         # hexagonal axes
+    "-3m1"  : ("-y,x-y,z", "y,x,-z"),                # trigonal(), 2-folds along a
+    "-31m"  : ("-y,x-y,z", "-y,-x,-z"),              # 2-folds along a*
+    "6/m"   : ("-y,x-y,z", "-x,-y,z"),
+    "6/mmm" : ("-y,x-y,z", "-x,-y,z", "y,x,-z"),     # hexagonal()
+    "m-3"   : ("z,x,y", "-x,-y,z"),
+    "m-3m"  : ("z,x,y", "-y,x,z"),                   # cubic()
+    "-3R"   : ("z,x,y",),                            # rhombohedral axes
+    "-3mR"  : ("z,x,y", "-z,-y,-x"),                 # rhombohedralP()
+}
+
+def laue_class(spacegroup, cell_choice="standard"):
+    """
+    The Laue class of a space group (number 1-230), a key of laue_generators.
+    cell_choice "rhombohedral" puts R space groups on rhombohedral axes.
+    """
+    from xfab import sg
+    spg = sg.sg(sgno=spacegroup)
+    if cell_choice == "rhombohedral" and spg.name.startswith("R"):
+        return {"-3": "-3R", "-3m1": "-3mR"}[spg.Laue]
+    return spg.Laue
+
+def laue_rotations(spacegroup, cell_choice="standard"):
+    """
+    Rotations of the Laue class of a space group (number 1-230).
+    These are the orientations diffraction cannot tell apart (Friedel's law).
+    cell_choice is "standard" or "rhombohedral" (R groups on rhombohedral axes)
+    Returns a group acting on ubi as op.ubi, like cubic() etc
+    """
+    return generate_group(*laue_generators[laue_class(spacegroup, cell_choice)])
+
+# Holohedry (point group of the lattice) of each crystal system, a key of laue_generators.
+# Trigonal space groups are split below: hP lattice (6/mmm) or hR lattice (-3m).
+_holohedry = {
+    "triclinic"    : "-1",
+    "monoclinic"   : "2/m",
+    "orthorhombic" : "mmm",
+    "tetragonal"   : "4/mmm",
+    "hexagonal"    : "6/mmm",
+    "cubic"        : "m-3m",
+}
+
+def lattice_group(spacegroup, cell_choice="standard"):
+    """
+    Rotations of the point group of the lattice (holohedry) of a space group
+    (number 1-230), as the same group objects as cubic(), hexagonal(), etc.
+    Peak positions only see the lattice: these are the orientations that index
+    the same peaks. It contains laue_rotations(spacegroup, cell_choice).
+    cell_choice is "standard" or "rhombohedral" (R groups on rhombohedral axes)
+    """
+    from xfab import sg
+    spg = sg.sg(sgno=spacegroup)
+    if spg.crystal_system == "trigonal":
+        if not spg.name.startswith("R"):
+            key = "6/mmm"   # a primitive trigonal lattice is hexagonal
+        elif cell_choice == "rhombohedral":
+            key = "-3mR"
+        else:
+            key = "-3m1"
+    else:
+        key = _holohedry[spg.crystal_system]
+    return generate_group(*laue_generators[key])
+
+def twin_operators(spacegroup, cell_choice="standard"):
+    """
+    One rotation per coset of laue_rotations() in lattice_group(), the identity first.
+    Applied as op.ubi, they give the orientations that index the same peak positions
+    but predict different intensities (the "flipmats" of a lattice-only indexing).
+    Only the identity when the Laue class is the lattice group (e.g. m-3m); two for
+    4/m, m-3, 6/m or the Dauphine twin of quartz (-3m1); four for -3 on hexagonal axes.
+    cell_choice is "standard" or "rhombohedral" (R groups on rhombohedral axes)
+    Returns a list of 3x3 matrices
+    """
+    laue = laue_rotations(spacegroup, cell_choice)
+    lattice = lattice_group(spacegroup, cell_choice)
+    ops = []
+    for op in lattice.group:  # the identity comes first
+        if not any(laue.isMember(np.dot(op, np.linalg.inv(o))) for o in ops):
+            ops.append(op)
+    return ops
+
+def twin_variants(ubi, spacegroup, cell_choice="standard"):
+    """
+    The twin variants of ubi: op.ubi for each op of twin_operators(), ubi first.
+    cell_choice is "standard" or "rhombohedral" (R groups on rhombohedral axes)
+    Returns a list of ubi matrices
+    """
+    return [np.dot(op, ubi) for op in twin_operators(spacegroup, cell_choice)]
+
+def cartesian(grp, B):
+    """
+    The operations of grp as rotations S of the crystal frame of B:
+    for ubi = (U.B)^-1, (op.ubi)^-1 = U.S.B
+    Returns an array (n, 3, 3) in the order of grp.group
+    """
+    Bi = np.linalg.inv(B)
+    return np.array([np.dot(B, np.dot(np.linalg.inv(o), Bi)) for o in grp.group])
 
 def find_uniq_u(u, grp, debug=0, func=np.trace):
+    if func is np.trace and not debug:
+        # trace(o.u) = sum_ij o_ij u_ji, so all the candidate traces at once
+        ops = grp._group_stack                      # (n, 3, 3), cached below
+        traces = ops.reshape(len(ops), 9).dot(np.asarray(u).T.ravel())
+        k = int(traces.argmax())
+        if traces[k] > np.trace(u):
+            return np.array(grp.op(ops[k], u))
+        return np.array(u)
     uniq = u
     tmax = func(uniq)
     for o in grp.group:
@@ -299,12 +421,13 @@ class trans_group(group):
         if ly2 > 1e-9:
             ny = np.dot(x,y)/ly2
             parl = ny * y
-            ints = np.round_(ny)
+            ints = np.round(ny)
             return x - ints * y
         else:
             return x
     def isMember(self, x):
         return group.isMember(self, self.reduce(x))
+
 
 def test():
     assert np.allclose( m_from_string( "x,y,z" ), np.identity(3))
@@ -363,12 +486,42 @@ def test():
 
 def getgroup(s):
     """
-    convert a user supplied string to a group
-    ... a little vague still
+    The group function for a name: getgroup("cubic") is cubic.
+
+    The names are lattice groups (holohedries): the rotations that map the
+    lattice onto itself. Orientations related by them index the same peak
+    positions, so these are the groups for indexing and makeuniq.
+
+    Space group number -> name
+        1-2      triclinic
+        3-15     monoclinic_b (unique axis b; monoclinic_a, monoclinic_c)
+        16-74    orthorhombic
+        75-142   tetragonal
+        143-167  hexagonal for a P lattice. R lattice (146 148 155 160 161
+                 166 167): trigonalH on hexagonal axes, trigonalP (same as
+                 rhombohedralP) on rhombohedral axes
+        168-194  hexagonal
+        195-230  cubic
+    lattice_group(number, cell_choice) gives the same groups.
+
+    The Laue group, laue_rotations(number, cell_choice), is what intensities
+    cannot tell apart. It is smaller than the lattice group in the Laue
+    classes 4/m, -3, 6/m and m-3, and for -3m1 and -31m on a P lattice.
+    Orientations related by the lattice group but not by the Laue group index
+    the same peaks with different intensities (twins by merohedry):
+    twin_operators(number, cell_choice) lists them.
+
+    "trigonal" raises ValueError: a P trigonal lattice is hexagonal.
     """
-    groups =['cubic', 'hexagonal','trigonal','tetragonal',
+    if s == 'trigonal':
+        raise ValueError('"trigonal" is ambiguous. Use "hexagonal" for a P '
+                         'trigonal lattice, "trigonalH" for an R lattice on '
+                         'hexagonal axes or "trigonalP" for an R lattice on '
+                         'rhombohedral axes. See help(ImageD11.sym_u.getgroup)')
+    groups =['cubic', 'hexagonal','tetragonal',
              'orthorhombic','monoclinic_c','monoclinic_a',
-             'monoclinic_b','triclinic','rhombohedralP'] 
+             'monoclinic_b','triclinic','rhombohedralP',
+             'trigonalH','trigonalP']
     if s in groups:
         return globals()[s]
     else:

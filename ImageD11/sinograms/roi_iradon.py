@@ -38,13 +38,23 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 """
 
-from scipy.fft import fft, ifft, fftfreq, fftshift
+try:
+    from scipy.fft import fft, ifft, fftfreq, fftshift
+except ImportError:  # scipy < 1.4 (python 2.7): numpy.fft has no workers argument
+    import numpy.fft
+    from numpy.fft import fftfreq, fftshift
+
+    def fft(a, axis=-1, workers=None):
+        return numpy.fft.fft(a, axis=axis)
+
+    def ifft(a, axis=-1, workers=None):
+        return numpy.fft.ifft(a, axis=axis)
 from scipy.interpolate import interp1d
 import numpy as np
 import concurrent.futures, os
-import skimage.transform.radon_transform
+import skimage.transform
 import numba
-from ImageD11 import cImageD11
+from ImageD11 import cImageD11, nputils
 
 
 def _sinogram_pad(n, o=None):
@@ -92,6 +102,24 @@ def _get_fourier_filter(size, filter_name):
     return fourier_filter[:, np.newaxis]
 
 
+@numba.njit(nogil=True, cache=True)
+def _backproject_linear(ypr, xpr, cos_t, sin_t, x0, proj, out):
+    """out[p] += sum_i np.interp(ypr[p]*cos_t[i] - xpr[p]*sin_t[i], x0[i] + arange(n),
+    proj[i], left=0, right=0)   i.e. linear interpolation on a unit-spaced grid"""
+    n = proj.shape[1]
+    for i in range(proj.shape[0]):
+        c = cos_t[i]
+        s = sin_t[i]
+        for p in range(out.shape[0]):
+            u = (ypr[p] * c - xpr[p] * s) - x0[i]
+            if u >= 0 and u <= n - 1:
+                j = int(u)
+                if j >= n - 1:
+                    out[p] += proj[i, n - 1]
+                else:
+                    out[p] += proj[i, j] + (u - j) * (proj[i, j + 1] - proj[i, j])
+
+
 # skimage.transform.iradon
 def iradon(radon_image,
            theta,
@@ -118,8 +146,7 @@ def iradon(radon_image,
     to_pad = _sinogram_pad(radon_image.shape[0], output_size)
     if projection_shifts is not None:
         assert projection_shifts.shape == radon_image.shape
-        projection_shifts = np.pad(projection_shifts, to_pad,
-                                   mode='constant', constant_values=0)
+        projection_shifts = np.pad(projection_shifts, to_pad, mode='edge')
     radon_image = np.pad(radon_image, to_pad,
                          mode='constant', constant_values=0)
     img_shape = radon_image.shape[0]
@@ -157,7 +184,29 @@ def iradon(radon_image,
     # interpolate data in parallel
     # if we are linear interpolating, np.interp is much faster
 
-    if interpolation == "linear":
+    if projection_shifts is None:
+        shift_per_proj = np.zeros(angles_count)
+    elif (projection_shifts == projection_shifts[:1]).all():
+        shift_per_proj = projection_shifts[0]
+    else:
+        shift_per_proj = None
+
+    if interpolation == "linear" and shift_per_proj is not None:
+        # each projection is sampled on a unit grid starting at x[0] + shift:
+        # fused numba loop, no temporaries, releases the GIL
+        xp_flat = xpr.ravel().astype(float)
+        yp_flat = ypr.ravel().astype(float)
+        cos_t = np.cos(rtheta)
+        sin_t = np.sin(rtheta)
+        x0 = x[0] + shift_per_proj
+        rf_t = np.ascontiguousarray(radon_filtered.T)
+
+        def run_interp(idx):
+            idx = np.asarray(idx, dtype=np.intp)
+            out = np.zeros(xp_flat.shape, float)
+            _backproject_linear(yp_flat, xp_flat, cos_t[idx], sin_t[idx], x0[idx], rf_t[idx], out)
+            return out.reshape(xpr.shape)
+    elif interpolation == "linear":
         def run_interp(idx):
             result = 0
             for i in idx:
@@ -299,11 +348,11 @@ def radon(image, theta,
             dx = projection_shifts.T[i]  # measured positions are shifted
         else:
             dx = None
-        rotated = skimage.transform.radon_transform.warp(padded_image, fxyrot,
-                                                         map_args={'angle': rtheta[i],
-                                                                   'center': center,
-                                                                   'projection_shifts': dx},
-                                                         clip=False)
+        rotated = skimage.transform.warp(padded_image, fxyrot,
+                                         map_args={'angle': rtheta[i],
+                                                   'center': center,
+                                                   'projection_shifts': dx},
+                                         clip=False)
         radon_image[:, i] = rotated.sum(0)
 
     slices = list(range(angles_count))
@@ -330,8 +379,8 @@ def fxyrot(colrow, angle=0, center=0, projection_shifts=None):
     col, row = colrow.T - center
     n = int(np.sqrt(col.shape[0]))
     assert n * n == col.shape[0]
-    col.shape = n, n
-    row.shape = n, n
+    col = nputils.reshape_no_copy(col, n, n)
+    row = nputils.reshape_no_copy(row, n, n)
     cos_a, sin_a = np.cos(angle), np.sin(angle)
     if projection_shifts is not None:
         ct = col.T
@@ -413,7 +462,7 @@ def mlem(sino,
     An "MLEM" algorithm from XRDUA was used in this paper:
 
     "Impurity precipitation in atomized particles evidenced by nano x-ray diffraction computed tomography"
-    Anne Bonnin; Jonathan P. Wright; Rémi Tucoulou; Hervé Palancher
+    Anne Bonnin; Jonathan P. Wright; Remi Tucoulou; Herve Palancher
     Appl. Phys. Lett. 105, 084103 (2014) https://doi.org/10.1063/1.4894009
 
     This python code implements something similar based on a youtube video (https://www.youtube.com/watch?v=IhETD4nSJec)
@@ -461,7 +510,7 @@ def mlem(sino,
         pad_width = [(pb, p - pb) for pb, p in zip(pad_before, pad)]
         pad_width[1] = (0, 0)
 
-        proj_shifts_padded = np.pad(projection_shifts, pad_width, mode='constant', constant_values=0)
+        proj_shifts_padded = np.pad(projection_shifts, pad_width, mode='edge')
 
     else:
         proj_shifts_padded = None
@@ -501,17 +550,44 @@ def mlem(sino,
 
     return mlem_rec
 
+def apply_halfmask_to_sino(sino, axis_row=None, real_mask=None):
+    """Weight a half-scan sinogram before reconstruction.
 
-def apply_halfmask_to_sino(sino):
-    """Applies halfmask correction to sinogram"""
+    In a half scan the dty range covers the rotation axis and one side of the sample
+    only, with omega over 360 degrees. Every point off the axis is then seen at half
+    the omega values, which is a complete half turn and enough to reconstruct. A point
+    on the axis has dty = y0 at every omega, so it is measured twice and needs weight
+    0.5; the unmeasured side is padded data and gets weight 0.
+
+    sino      : (ny, nangles), dty along the first axis
+    axis_row  : index of the rotation axis row. Defaults to len(sino) // 2, which is
+                where correct_bins_for_half_scan puts it.
+    real_mask : optional bool array over the ny rows, True on measured bins
+                (ds.ybin_real_mask). Used to decide which side was scanned. If not
+                given, the side holding more signal is used.
+    """
+    ny = sino.shape[0]
+    if axis_row is None:
+        axis_row = ny // 2
+    axis_row = int(np.clip(np.round(axis_row), 0, ny - 1))
+
+    if real_mask is not None:
+        real_mask = np.asarray(real_mask, dtype=bool)
+        if real_mask.shape[0] != ny:
+            raise ValueError("real_mask does not match the sinogram row count")
+        low_is_real = real_mask[:axis_row].sum() >= real_mask[axis_row + 1:].sum()
+    else:
+        low_is_real = (np.abs(sino[:axis_row]).sum()
+                       >= np.abs(sino[axis_row + 1:]).sum())
+
     halfmask = np.zeros_like(sino)
+    if low_is_real:
+        halfmask[:axis_row, :] = 1.0
+    else:
+        halfmask[axis_row + 1:, :] = 1.0
+    halfmask[axis_row, :] = 0.5
 
-    halfmask[:len(halfmask) // 2 - 1, :] = 1
-    halfmask[len(halfmask) // 2 - 1, :] = 0.5
-
-    sino_halfmasked = sino.copy() * halfmask
-
-    return sino_halfmasked
+    return sino.copy() * halfmask
 
 
 def correct_recon_central_zingers(recon, radius=25):
