@@ -1,4 +1,4 @@
-"""Run one joint tomographic strain fit locally or from a shared Slurm directory."""
+"""Run two-step shape and strain refinement locally or from a shared Slurm directory."""
 from __future__ import division
 
 import inspect
@@ -106,7 +106,7 @@ def run_job(input_file):
 
 
 class run_tomo_strain(object):
-    """Submit a single joint fit, preserving competition for measured pixels.
+    """Submit one two-step fit, preserving competition for measured pixels.
 
     wkdir must be accessible from the compute node. Paths are relative to wkdir.
     DS can be a cleaned dictionary or a flat DS HDF5 file. Supply cuda_peakfile
@@ -116,7 +116,7 @@ class run_tomo_strain(object):
 
     With use_cluster=True, run() returns the Slurm ID. With use_cluster=False
     it returns the fit. Both write result_file alongside the staged input.
-    Each completed outer iteration also updates tmap_file in that directory.
+    The frozen shape and each completed strain fit also updates tmap_file in that directory.
     Optionally give a tmap_file path relative to wkdir for a dedicated output.
     Set keep_iterations=False for only the latest TensorMap, or save_tmap=False
     to disable TensorMap export entirely.
@@ -182,9 +182,8 @@ class run_tomo_strain(object):
             raise ValueError('Missing DS fields {}'.format(missing))
         options = dict(self.args)
         bound = inspect.getcallargs(refine_grainmap_strain, DS=ds, sparse_cuda_dict=None, **options)
-        if options.get('merge_options') is not None:
-            from ImageD11.forward_model.sparse_pixel_merge import affine_schedule
-            affine_schedule(bound['merge_options'], bound['max_outer'])
+        from ImageD11.forward_model.cuda_tomo_strain import _settings
+        _settings(bound)
         _positive_vector(options['sigma'], 4, 'sigma')
         _positive_vector(options['window'], 3, 'window')
         if not 0 < options['max_strain'] < 1./3.:
