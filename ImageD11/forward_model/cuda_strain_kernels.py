@@ -96,7 +96,11 @@ __global__ void profiles(int start, int n, int terms, int adjoint,
     int row=blockIdx.x*blockDim.x+threadIdx.x;
     if(row>=n) return;
     int i=start+row;
-    const double *o=obs+4LL*i;
+    const double *o=obs+(long long)OBS_WIDTH*i;
+    double sw=p[1], sf=p[2], ss=p[3], amplitude=1.;
+#if OBS_WIDTH == 8
+    sw=o[4]; sf=o[5]; ss=o[6]; amplitude=o[7];
+#endif
     double value=0., local_grad[NCOMP];
     double weight=1.;
     if(weighted && terms) weight=root[i];
@@ -112,15 +116,15 @@ __global__ void profiles(int start, int n, int terms, int adjoint,
         if(dy*dy+dz*dz>p[5]*p[5]) continue;
         int v=ids[j];
         double t=(o[0]-a[0])/p[0], w=wrap(o[1]-a[1]);
-        double f=(o[2]-a[2])/p[2], s=(o[3]-a[3])/p[3];
-        double beam=exp(-0.5*(t*t+f*f+s*s)), rock, slope;
+        double f=(o[2]-a[2])/sf, s=(o[3]-a[3])/ss;
+        double beam=amplitude*exp(-0.5*(t*t+f*f+s*s)), rock, slope;
         if(p[6]==0.) {
-            rock=exp(-0.5*w*w/(p[1]*p[1]));
-            slope=rock*w/(p[1]*p[1]);
+            rock=exp(-0.5*w*w/(sw*sw));
+            slope=rock*w/(sw*sw);
         } else {
-            double lo=(w-p[6]/2.)/p[1], hi=(w+p[6]/2.)/p[1];
+            double lo=(w-p[6]/2.)/sw, hi=(w+p[6]/2.)/sw;
             rock=0.5*(erf(hi/sqrt(2.))-erf(lo/sqrt(2.)));
-            slope=(exp(-0.5*lo*lo)-exp(-0.5*hi*hi))/(2.5066282746310005*p[1]);
+            slope=(exp(-0.5*lo*lo)-exp(-0.5*hi*hi))/(2.5066282746310005*sw);
         }
         if(adjoint==1) {
             atomicAdd(gradient+v,values[i]*beam*rock);
@@ -131,7 +135,7 @@ __global__ void profiles(int start, int n, int terms, int adjoint,
         if(terms || adjoint>=2) {
             for(int k=0;k<NCOMP;k++) {
                 const double *d=jac+4LL*NCOMP*j+k;
-                double local=amp*(rock*(t/p[0]*d[0]+f/p[2]*d[2*NCOMP]+s/p[3]*d[3*NCOMP])+slope*d[NCOMP]);
+                double local=amp*(rock*(t/p[0]*d[0]+f/sf*d[2*NCOMP]+s/ss*d[3*NCOMP])+slope*d[NCOMP]);
                 if(adjoint==2) value+=local*gradient[1LL*NCOMP*v+k];
                 else if(adjoint==3) atomicAdd(gradient+1LL*NCOMP*v+k,local*values[i]);
                 else if(adjoint==4) {
@@ -186,7 +190,10 @@ class DeviceProfiles(object):
             raise RuntimeError('Double precision occupancy accumulation requires compute capability >= 6.0')
         self.cuda = cuda
         self.width = width
-        self.module = SourceModule('#define NCOMP {}\n'.format(width) + _SOURCE)
+        obs_width = data['obs'].shape[1]
+        if obs_width not in (4, 8):
+            raise ValueError('Expected raw or merged profile observations.')
+        self.module = SourceModule('#define NCOMP {}\n#define OBS_WIDTH {}\n'.format(width, obs_width) + _SOURCE)
         self.project = self.module.get_function('project')
         self.profile = self.module.get_function('profiles')
         self.gram = self.module.get_function('gram')

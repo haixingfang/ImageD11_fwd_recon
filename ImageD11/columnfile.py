@@ -391,6 +391,24 @@ class columnfile(object):
         #cnw.set_attributes()
         return cnw
 
+    def copyrows_cols(self, rows, cols):
+        """
+        Returns a copy of select rows AND select columns of the columnfile.
+        rows : bool mask or integer index array over rows
+        cols : list of column names to keep (others are dropped, saving memory)
+        Like copyrows, but narrows to `cols` so unwanted columns are never copied.
+        """
+        self.chkarray()
+        missing = [c for c in cols if c not in self.titles]
+        if missing:
+            raise KeyError("Columns not in file: " + ", ".join(missing))
+        cnw = columnfile(self.filename, new=True)
+        cnw.titles = [t for t in cols]
+        cnw.parameters = parameters.parameters(**self.parameters.parameters.copy())
+        idx = {t: i for i, t in enumerate(self.titles)}
+        cnw.bigarray = [self.__data[idx[t]][rows] for t in cols]
+        return cnw
+    
     def chkarray(self):
         """
         Ensure self.bigarray holds our attributes
@@ -532,6 +550,19 @@ class columnfile(object):
             modg =  np.sqrt( gx * gx + gy * gy + gz * gz )
             self.addcolumn(modg, "ds") # dstar
 
+    def updateGeometry_fpairs(self, ds=None, pair_type=None, **kwds):
+        """
+        Same as updateGeometry, but each peak in a Friedel pair is computed
+        from its own source position (omega, eta or horizontal pairs, in this
+        order of priority, or pair_type). Also writes the source positions
+        'sx', 'sy'. Returns the pair type used and the pair residual.
+        See ImageD11.friedel_pairs.update_geometry_fpairs for the options.
+        """
+        # imported here: friedel_pairs imports columnfile
+        from ImageD11.friedel_pairs import update_geometry_fpairs
+        return update_geometry_fpairs(self, ds=ds, pair_type=pair_type,
+                                      **kwds)
+
 
 
 class newcolumnfile(columnfile):
@@ -605,6 +636,8 @@ try:
                 g.create_dataset( t, data = dat,
                                   compression=compression,
                                   compression_opts=compression_opts )
+        add_nexus_attributes(g)
+
         if opened:
             h.close()
 
@@ -628,6 +661,7 @@ try:
             else:
                 ty = np.float64
             g.create_dataset( t, data = getattr(cf, t).astype( ty ) )
+        add_nexus_attributes(g)
         h.close()
 
     def colfile_from_hdf( hdffile , name=None, obj=None ):
@@ -682,7 +716,7 @@ try:
         col.sortedby = g.attrs.get('sorted_by', None)
         col.nrows = len( g[newtitles[0]] )
         for name in newtitles:
-            col.addcolumn( g[name][:].copy(), name )
+            col.addcolumn( g[name][:], name )
         h.close()
         return col
 
@@ -748,242 +782,235 @@ except ImportError:
         hdferr()
 
 
-try:
-    import pandas as pd
-    class PandasColumnfile(columnfile):
-        def __init__(self, filename=None, new=False):
-            self._df = pd.DataFrame()
-            self.filename = filename
-            if filename is not None:
-                self.parameters = parameters.parameters(filename=filename)
-            else:
-                self.parameters = parameters.parameters()
-            if not new:
-                self.readfile(filename)
-
-        def __getattribute__(self, item):
-            # called whenever getattr(item, 'attr') or item.attr is called
-            # for speed, look in self._df FIRST before giving up
-            if item == '_df':
-                return object.__getattribute__(self, item)
-            if item in self._df.columns:
-                return super(PandasColumnfile, self).__getattribute__('_df')[item].to_numpy()
-            return super(PandasColumnfile, self).__getattribute__(item)
-
-        def __setattr__(self, key, value):
-            if key == "_df":
-                object.__setattr__(self, key, value)
-                return
-            if key in self.titles:
-                self._df[key] = value
-                return
-            super(PandasColumnfile, self).__setattr__(key, value)
-
-        @property
-        def nrows(self):
-            return self._df.index.size
-
-        @nrows.setter
-        def nrows(self, value):
-            # we don't set the number of rows explicitly for Pandas dataframes
-            pass
-
-        @property
-        def ncols(self):
-            return len(self._df.columns)
-
-        @property
-        def titles(self):
-            return self._df.columns.tolist()
-
-        def removerows(self, column_name, values, tol=0):
-            """
-            removes rows where self.column_name == values
-            values is a list of values to remove
-            column name should be in self.titles
-            tol is for floating point (fuzzy) comparisons versus integer
-            """
-
-            if tol <= 0:
-                # exact match comparisons
-                matching_row_indices = self._df[self._df[column_name].isin(values)].index
-                self._df.drop(matching_row_indices, inplace=True)
-            else:
-                # floating point
-                matching_row_indices = self._df.loc[np.abs(self._df[column_name] - values) < tol].index
-                self._df.drop(matching_row_indices, inplace=True)
-
-        def sortby(self, name):
-            """
-            Sort arrays according to column named "name"
-            """
-            self._df.sort_values(name, inplace=True)
-
-        def reorder(self, indices):
-            """
-            Put array into the order given by indices
-            ... normally indices would come from np.argsort of something
-            """
-            self._df = self._df.loc[indices]
-
-        def writefile(self, filename):
-            """
-            write an ascii columned file
-            """
-
-            # TODO: Can be greatly sped up with pd.write_csv
-
-            # self.chkarray()
-
-            # create a text buffer
-            s_buf = io.StringIO()
-
-            # Write as "# name = value\n"
-            parnames = list(self.parameters.get_parameters().keys())
-            parnames.sort()
-            for p in parnames:
-                s_buf.write("# %s = %s\n" % (p, str(self.parameters.get(p))))
-
-            s_buf.write('# ')
-
-            def format_func(value, fmt):
-                return fmt % value
-
-            # get a dictionary of format strings
-
-            format_funcs = {}
-            for title in self.titles:
-                try:
-                    format_str = FORMATS[title]
-                except KeyError:
-                    format_str = "%f"
-                format_funcs[title] = partial(format_func, fmt=format_str)
-
-            self._df.to_string(s_buf, index=False, formatters=format_funcs)
-
-            s_buf.seek(0)
-
-            with open(filename, 'w') as file:
-                file.write(s_buf.getvalue())
-
-        def readfile(self, filename):
-            """
-            Reads in an ascii columned file
-            """
+class PandasColumnfile(columnfile):
+    def __init__(self, filename=None, new=False):
+        import pandas as pd
+        self._df = pd.DataFrame()
+        self.filename = filename
+        if filename is not None:
             self.parameters = parameters.parameters(filename=filename)
+        else:
+            self.parameters = parameters.parameters()
+        if not new:
+            self.readfile(filename)
 
-            i = 0
-            # Check if this is a hdf file: magic number
-            with open(filename, "rb") as f:
-                magic = f.read(4)
-            #              1 2 3 4 bytes
-            if magic == b'\x89HDF':
-                print("Reading your columnfile in hdf format")
-                colfile_from_hdf(filename, obj=self)
-                return
+    def __getattribute__(self, item):
+        # called whenever getattr(item, 'attr') or item.attr is called
+        # for speed, look in self._df FIRST before giving up
+        if item == '_df':
+            return object.__getattribute__(self, item)
+        if item in self._df.columns:
+            return super(PandasColumnfile, self).__getattribute__('_df')[item].to_numpy()
+        return super(PandasColumnfile, self).__getattribute__(item)
 
-            # pandas read from CSV method
-            # key-value stuff
+    def __setattr__(self, key, value):
+        if key == "_df":
+            object.__setattr__(self, key, value)
+            return
+        if key in self.titles:
+            self._df[key] = value
+            return
+        super(PandasColumnfile, self).__setattr__(key, value)
 
-            with open(filename, "r") as f:
-                raw = f.readlines()
-            header = True
-            while header and i < len(raw):
-                if len(raw[i].lstrip()) == 0:
-                    # skip blank lines
-                    i += 1
-                    continue
-                if raw[i][0] == "#":
-                    # title line
-                    if raw[i].find("=") > -1:
-                        # key = value line
-                        name, value = clean(raw[i][1:].split("=", 1))
-                        self.parameters.addpar(
-                            parameters.par(name, value))
-                    else:
-                        pass
-                    i += 1
+    @property
+    def nrows(self):
+        return self._df.index.size
+
+    @nrows.setter
+    def nrows(self, value):
+        # we don't set the number of rows explicitly for Pandas dataframes
+        pass
+
+    @property
+    def ncols(self):
+        return len(self._df.columns)
+
+    @property
+    def titles(self):
+        return self._df.columns.tolist()
+
+    def removerows(self, column_name, values, tol=0):
+        """
+        removes rows where self.column_name == values
+        values is a list of values to remove
+        column name should be in self.titles
+        tol is for floating point (fuzzy) comparisons versus integer
+        """
+
+        if tol <= 0:
+            # exact match comparisons
+            matching_row_indices = self._df[self._df[column_name].isin(values)].index
+            self._df.drop(matching_row_indices, inplace=True)
+        else:
+            # floating point
+            matching_row_indices = self._df.loc[np.abs(self._df[column_name] - values) < tol].index
+            self._df.drop(matching_row_indices, inplace=True)
+
+    def sortby(self, name):
+        """
+        Sort arrays according to column named "name"
+        """
+        self._df.sort_values(name, inplace=True)
+
+    def reorder(self, indices):
+        """
+        Put array into the order given by indices
+        ... normally indices would come from np.argsort of something
+        """
+        self._df = self._df.loc[indices]
+
+    def writefile(self, filename):
+        """
+        write an ascii columned file
+        """
+
+        # TODO: Can be greatly sped up with pd.write_csv
+
+        # self.chkarray()
+
+        # create a text buffer
+        s_buf = io.StringIO()
+
+        # Write as "# name = value\n"
+        parnames = list(self.parameters.get_parameters().keys())
+        parnames.sort()
+        for p in parnames:
+            s_buf.write("# %s = %s\n" % (p, str(self.parameters.get(p))))
+
+        s_buf.write('# ')
+
+        def format_func(value, fmt):
+            return fmt % value
+
+        # get a dictionary of format strings
+
+        format_funcs = {}
+        for title in self.titles:
+            try:
+                format_str = FORMATS[title]
+            except KeyError:
+                format_str = "%f"
+            format_funcs[title] = partial(format_func, fmt=format_str)
+
+        self._df.to_string(s_buf, index=False, formatters=format_funcs)
+
+        s_buf.seek(0)
+
+        with open(filename, 'w') as file:
+            file.write(s_buf.getvalue())
+
+    def readfile(self, filename):
+        """
+        Reads in an ascii columned file
+        """
+        import pandas as pd
+        self.parameters = parameters.parameters(filename=filename)
+
+        i = 0
+        # Check if this is a hdf file: magic number
+        with open(filename, "rb") as f:
+            magic = f.read(4)
+        #              1 2 3 4 bytes
+        if magic == b'\x89HDF':
+            print("Reading your columnfile in hdf format")
+            colfile_from_hdf(filename, obj=self)
+            return
+
+        # pandas read from CSV method
+        # key-value stuff
+
+        with open(filename, "r") as f:
+            raw = f.readlines()
+        header = True
+        while header and i < len(raw):
+            if len(raw[i].lstrip()) == 0:
+                # skip blank lines
+                i += 1
+                continue
+            if raw[i][0] == "#":
+                # title line
+                if raw[i].find("=") > -1:
+                    # key = value line
+                    name, value = clean(raw[i][1:].split("=", 1))
+                    self.parameters.addpar(
+                        parameters.par(name, value))
                 else:
-                    first_data_row = i
-                    header = False
+                    pass
+                i += 1
+            else:
+                first_data_row = i
+                header = False
 
-            # print(f"Skipping {first_data_row-1} header rows")
+        # print(f"Skipping {first_data_row-1} header rows")
 
-            column_titles = raw[first_data_row - 1].replace("# ", "").lstrip(" ").split()
-            # print(f"Column titles are {column_titles}")
+        column_titles = raw[first_data_row - 1].replace("# ", "").lstrip(" ").split()
+        # print(f"Column titles are {column_titles}")
 
-            self._df = pd.read_csv(filename, skiprows=range(first_data_row), sep=r'\s+', header=None, names=column_titles)
+        dtype = {}
+        for name in column_titles:
+            if name in FLOATS:
+                dtype[name] = float
+            elif name in INTS:
+                dtype[name] = int
+        self._df = pd.read_csv(filename, skiprows=range(first_data_row), sep=r'\s+', header=None, names=column_titles, dtype=dtype)
 
-            self.parameters.dumbtypecheck()
-            # self.set_attributes()
+        self.parameters.dumbtypecheck()
+        # self.set_attributes()
 
-        def filter(self, mask):
-            """
-            mask is an nrows long array of true/false
-            """
-            if len(mask) != self.nrows:
-                raise Exception("Mask is the wrong size")
-            msk = np.array(mask, dtype=bool)
-            # back to list here
-            self._df.drop(self._df[~msk].index, inplace=True)
+    def filter(self, mask):
+        """
+        mask is an nrows long array of true/false
+        """
+        if len(mask) != self.nrows:
+            raise Exception("Mask is the wrong size")
+        msk = np.array(mask, dtype=bool)
+        # back to list here
+        self._df.drop(self._df[~msk].index, inplace=True)
 
-        def copy(self):
-            """
-            Returns a (deep) copy of the columnfile
-            """
-            cnw = PandasColumnfile(self.filename, new=True)
-            cnw.parameters = parameters.parameters( **self.parameters.parameters.copy() )
-            cnw._df = self._df.copy(deep=True)
-            return cnw
+    def copy(self):
+        """
+        Returns a (deep) copy of the columnfile
+        """
+        cnw = PandasColumnfile(self.filename, new=True)
+        cnw.parameters = parameters.parameters( **self.parameters.parameters.copy() )
+        cnw._df = self._df.copy(deep=True)
+        return cnw
 
-        def copyrows(self, rows):
-            """
-            Returns a copy of select rows of the columnfile
-            """
+    def copyrows(self, rows):
+        """
+        Returns a copy of select rows of the columnfile
+        """
 
-            cnw = PandasColumnfile(self.filename, new=True)
-            cnw.parameters = parameters.parameters( **self.parameters.parameters.copy() )
-            cnw._df = self._df.iloc[rows]
+        cnw = PandasColumnfile(self.filename, new=True)
+        cnw.parameters = parameters.parameters( **self.parameters.parameters.copy() )
+        cnw._df = self._df.iloc[rows]
 
-            return cnw
+        return cnw
 
-        def addcolumn(self, col, name):
-            """
-            Add a new column col to the object with name "name"
-            Overwrites in the case that the column already exists
-            """
-            self._df[name] = col
+    def addcolumn(self, col, name):
+        """
+        Add a new column col to the object with name "name"
+        Overwrites in the case that the column already exists
+        """
+        self._df[name] = col
 
-        # Not obvious, but might be a useful alias
-        setcolumn = addcolumn
+    # Not obvious, but might be a useful alias
+    setcolumn = addcolumn
 
-        def getcolumn(self, name):
-            """
-            Gets data, if column exists
-            """
-            return self._df[name].to_numpy()
-
-
-    class NewPandasColumnfile(PandasColumnfile):
-        """ Just like a columnfile, but for creating new
-        files """
-
-        def __init__(self, titles):
-            super().__init__(self, filename=None, new=True)
-            self._df.columns = titles
-
-except ImportError:
-    def pderr():
-        raise Exception("You do not have pandas installed!")
+    def getcolumn(self, name):
+        """
+        Gets data, if column exists
+        """
+        return self._df[name].to_numpy()
 
 
-    class PandasColumnfile(columnfile):
-        def __init__(self, filename=None, new=False):
-            pderr()
+class NewPandasColumnfile(PandasColumnfile):
+    """ Just like a columnfile, but for creating new
+    files """
 
-    class NewPandasColumnfile(PandasColumnfile):
-        def __init__(self, titles):
-            pderr()
+    def __init__(self, titles):
+        super().__init__(self, filename=None, new=True)
+        self._df.columns = titles
 
 
 def bench():
@@ -1049,6 +1076,25 @@ def colfile2db( colfilename, dbname ):
     curs.close()
     dbo.commit()
     dbo.close()
+
+SIGNALS = ('Number_of_pixels', 'sum_intensity', 'avg_intensity')
+AXES_COUPLES = (('ds', 'eta'), ('fc', 'sc'), ('f_raw', 's_raw'))
+
+def add_nexus_attributes(group):
+    col_attributes = set(group.keys())
+    available_signals = [s for s in SIGNALS if s in col_attributes]
+    if not available_signals:
+        return
+    group.parent.attrs['default'] = group.name
+    group.attrs['NX_class'] = 'NXdata'
+    group.attrs['signal'] = available_signals[0]
+    if available_signals[1:]:
+        group.attrs['auxiliary_signals'] = available_signals[1:]
+
+    for (ax0, ax1) in AXES_COUPLES:
+        if ax0 in col_attributes and ax1 in col_attributes:
+            group.attrs['axes'] = [ax0, ax1]
+            return
 
 if __name__ == "__main__":
     bench()

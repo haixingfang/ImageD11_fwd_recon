@@ -7,10 +7,12 @@ warnings.simplefilter('ignore', category=numba.core.errors.NumbaPerformanceWarni
 
 import h5py
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from ImageD11.sinograms.geometry import recon_to_step
 from ImageD11.sinograms.sinogram import save_array
-from ImageD11 import unitcell
+from ImageD11 import unitcell, nputils
+from ImageD11 import sym_u
 
 
 # from ImageD11.sinograms.point_by_point import nb_inv_3d
@@ -39,6 +41,31 @@ def fast_invert(mat, res):
         res[...] = np.nan
     else:
         res[...] = np.linalg.inv(mat)
+        
+
+@numba.guvectorize([(numba.float64[:, :], numba.float64[:], numba.float64[:, :])],'(n,n)->(n),(n,n)',nopython=True, cache=True, target='parallel')
+def eig_decomp(mat, eigvals, eigvecs):
+    """
+    eigen-decomposition of a symmetric NxN matrix. for eigen-strain, eigen-stress
+    To use (no need to pre-populate outputs): ``vals, vecs = fast_eig_decomp(mat)``
+    Automatically broadcastable over any higher-order size input array,
+    provided the last dimensions are ``NxN``, e.g ``(100, 100, 5, 3, 3)``.
+    Eigenvalues/eigenvectors are sorted from highest to lowest eigenvalue.
+    NaN input (checked on the [0,0] entry) propagates to NaN outputs.
+    
+    :param mat: The NxN symmetric matrix to decompose
+    :type mat: np.ndarray
+    :return: (eigvals, eigvecs) - eigvals shape (...,N), eigvecs shape (...,N,N)
+             with eigvecs[..., :, k] the eigenvector for eigvals[..., k]
+    :rtype: (np.ndarray, np.ndarray)
+    """
+    if np.isnan(mat[0, 0]):
+        eigvals[...] = np.nan
+        eigvecs[...] = np.nan
+    else:
+        vals, vecs = np.linalg.eigh(mat)  # ascending order
+        eigvals[...] = vals[::-1]
+        eigvecs[...] = vecs[:, ::-1]
 
 
 # take in a nxn float64 array, return a nxn float64 array
@@ -520,6 +547,168 @@ def u_to_euler(u, dum, res):
         res[..., 2] = phi2
 
 
+# Symmetry-aware misorientation and grain-averaging helpers.
+# These back TensorMap.get_mis2mean() and TensorMap.kam(), and the tensor
+# analogue TensorMap.grain_mean_tensor().
+
+def sym_ops_from_phase(ucell):
+    """Proper rotation operators (Nsym, 3, 3) for an ImageD11 unitcell: the
+    rotations of the Laue class of its spacegroup (ImageD11.sym_u.laue_rotations)
+    in the same crystal Cartesian frame as ucell.B / U, so they can be applied
+    to U directly.
+
+    The cell must be in the standard setting of its spacegroup (monoclinic:
+    unique axis b). R spacegroups may be on hexagonal or rhombohedral axes,
+    as ucell.cell_choice says. Pass sym_ops= explicitly for any other setting.
+    """
+    try:
+        spacegroup = ucell.spacegroup
+    except AttributeError:
+        raise AttributeError(
+            "sym_ops_from_phase needs an integer spacegroup number on this "
+            "unitcell (unitcell(..., symmetry=<spacegroup number>)), not a "
+            "Bravais letter. Pass sym_ops= explicitly instead."
+        )
+
+    ops = sym_u.cartesian(sym_u.laue_rotations(spacegroup, ucell.cell_choice), ucell.B)
+    if not np.allclose(np.matmul(ops, np.transpose(ops, (0, 2, 1))), np.eye(3), atol=1e-6):
+        raise ValueError(
+            "Cell %s is not in the standard setting of spacegroup %s. "
+            "Pass sym_ops= explicitly instead." % (ucell.lattice_parameters, spacegroup))
+    return ops
+
+
+def sym_reduce(U, U_ref, sym_ops):
+    """Pick, for each U, the symmetry equivalent U @ S closest to U_ref.
+
+    U, U_ref : (..., 3, 3) orientation matrices (crystal -> lab, as ImageD11 U)
+    sym_ops  : (Nsym, 3, 3) proper rotations in the crystal frame
+
+    Returns (U_reduced, disorientation_angle_in_radians).
+
+    Only one pass over the group is needed even though both crystals carry
+    symmetry: minimising the angle of S1.T @ (U_ref.T @ U) @ S2 over all pairs is
+    the same as minimising over (U_ref.T @ U) @ S for a single S, because
+    S1 @ (S1.T @ D @ S2) @ S1.T == D @ (S2 @ S1.T) and conjugation preserves the
+    rotation angle. So |G| operations, not |G|**2.
+    """
+    delta = np.einsum('...ji,...jk->...ik', U_ref, U)   # U_ref.T @ U
+    best_tr = np.full(delta.shape[:-2], -np.inf)
+    best_op = np.zeros(delta.shape[:-2], dtype=np.intp)
+    for i, s in enumerate(sym_ops):
+        tr = np.einsum('...ij,ji->...', delta, s)       # trace(delta @ s)
+        better = tr > best_tr
+        best_tr[better] = tr[better]
+        best_op[better] = i
+    angle = np.arccos(np.clip((best_tr - 1.0) * 0.5, -1.0, 1.0))
+    return np.matmul(U, sym_ops[best_op]), angle
+
+
+def grain_mean_U(U, labels, sym_ops, n_iter=3):
+    """Symmetry-aware mean orientation of each grain.
+
+    U      : (N, 3, 3) orientation matrices, no NaNs
+    labels : (N,)      integer grain labels
+    Returns (unique_labels (G,), U_mean (G, 3, 3), inverse (N,)) where
+    U_mean[inverse] is the mean orientation of each voxel's grain.
+
+    Averaging orientations naively is meaningless when symmetry-equivalent
+    variants are mixed, so every voxel is first pulled onto the branch closest
+    to a running reference, then averaged with Markley's method (principal
+    eigenvector of sum(q q.T), which is immune to the q/-q sign ambiguity).
+    The reference starts as one arbitrary member of the grain and is refined.
+    """
+    ulabels, first, inverse = np.unique(labels, return_index=True, return_inverse=True)
+    inverse = inverse.ravel()
+    ngrains = ulabels.size
+    U_mean = U[first]                       # seed: one arbitrary member per grain
+
+    for _ in range(n_iter):
+        U_red, _ = sym_reduce(U, U_mean[inverse], sym_ops)
+        q = Rotation.from_matrix(U_red).as_quat()             # (N, 4)
+        outer = (q[:, :, None] * q[:, None, :]).reshape(-1, 16)
+        acc = np.stack([np.bincount(inverse, weights=outer[:, k], minlength=ngrains)
+                        for k in range(16)], axis=-1).reshape(ngrains, 4, 4)
+        q_mean = np.linalg.eigh(acc)[1][:, :, -1]             # largest eigenvector
+        U_mean = Rotation.from_quat(q_mean).as_matrix()
+
+    return ulabels, U_mean, inverse
+
+
+def kernel_offsets(radius=1, metric='box', perimeter_only=False, steps=None):
+    """Neighbour offsets (dz, dy, dx) making up a KAM kernel.
+
+    radius  : kernel size, in voxels by default. If `steps` is given it is a
+              physical radius in the same units as steps (um), which is what you
+              want when the z step is much coarser than the x/y step - a
+              radius-1 box kernel on a 1x1x5 um grid is not isotropic.
+    metric  : 'box'     -> max|d| <= radius   (26 neighbours at radius 1 in 3D,
+                                               8 in a single-layer map)
+              'diamond' -> sum|d| <= radius   (6 neighbours at radius 1, i.e. the
+                                               face-sharing set)
+              'sphere'  -> |d| <= radius
+    perimeter_only : keep only the outer shell of the kernel, within one step of
+              the edge. This is the OIM "perimeter only" option, and it is the
+              one that keeps KAM comparable as you grow the kernel, since the
+              inner points otherwise dominate the average.
+
+    Returns only half the offsets: for every d returned, -d is omitted, because
+    disorientation is symmetric and each pair only needs computing once.
+    """
+    if steps is None:
+        steps = (1.0, 1.0, 1.0)
+    steps = np.asarray(steps, dtype=float)
+
+    nmax = np.floor(radius / steps + 1e-9).astype(int)
+    grid = np.meshgrid(*[np.arange(-n, n + 1) for n in nmax], indexing='ij')
+    offs = np.stack([g.ravel() for g in grid], axis=-1)
+    phys = offs * steps
+
+    if metric == 'box':
+        dist = np.abs(phys).max(axis=1)
+    elif metric == 'diamond':
+        dist = np.abs(phys).sum(axis=1)
+    elif metric == 'sphere':
+        dist = np.sqrt((phys ** 2).sum(axis=1))
+    else:
+        raise ValueError("metric must be 'box', 'diamond' or 'sphere'")
+
+    keep = (dist <= radius + 1e-9) & (dist > 0)
+    if perimeter_only:
+        keep &= dist > radius - steps.min() + 1e-9
+
+    offs = offs[keep]
+    # drop one of each +/- pair: keep those whose first nonzero component is +ve
+    lead = offs[np.arange(len(offs)), (offs != 0).argmax(axis=1)]
+    return offs[lead > 0]
+
+
+def _shift_slices(shape, offset):
+    """Slice pair such that a[dst] is element-wise paired with a[src] at +offset."""
+    dst, src = [], []
+    for n, d in zip(shape, offset):
+        if d >= 0:
+            dst.append(slice(0, max(n - d, 0)))
+            src.append(slice(min(d, n), n))
+        else:
+            dst.append(slice(min(-d, n), n))
+            src.append(slice(0, max(n + d, 0)))
+    return tuple(dst), tuple(src)
+
+
+def _equivalent(T, kind):
+    """von Mises equivalent scalar of a (..., 3, 3) tensor field.
+
+    strain: sqrt(2/3 e':e'),  stress: sqrt(3/2 s':s'), both taken on the
+    deviatoric part, both reducing to the axial value for a uniaxial state.
+    """
+    tr = np.trace(T, axis1=-2, axis2=-1)
+    dev = T - (tr / 3.0)[..., None, None] * np.eye(3)
+    j2 = (dev * dev).sum(axis=(-2, -1))
+    factor = 2.0 / 3.0 if kind == 'strain' else 1.5
+    return np.sqrt(factor * j2)
+
+
 class TensorMap:
     """This is a class to store a contiguous voxel-based representation of a sample.
     At its core is the self.maps attribute, which is a dictionary of Numpy arrays.
@@ -551,6 +740,12 @@ class TensorMap:
 
         # dict to store the meta orix orientations for each phase ID
         self._meta_orix_oriens = dict()
+
+        # per-grain orientation spread (label -> GOS), filled in by get_mis2mean()
+        self.gos = dict()
+
+        # per-grain tensor stats (map_name -> dict), filled in by grain_mean_tensor()
+        self.grain_tensors = dict()
 
         # dict to store grain merges
         # e.g when we merge together multiple TensorMap layers
@@ -839,6 +1034,34 @@ class TensorMap:
             self.add_map('eps_devia', eps_devia_map)
             return eps_devia_map
 
+    @property
+    def eps_eigvals(self):
+        """
+        The per-voxel eigenvalues of eps_sample, sorted from highest to lowest.
+        Shape (..., 3)
+        """
+        if 'eps_eigvals' in self.keys():
+            return self.maps['eps_eigvals']
+        else:
+            eigvals, eigvecs = eig_decomp(self.eps_sample)
+            self.add_map('eps_eigvals', eigvals)
+            self.add_map('eps_eigvecs', eigvecs)
+            return eigvals
+
+    @property
+    def eps_eigvecs(self):
+        """
+        The per-voxel eigenvectors of eps_sample, sorted to match eps_eigvals
+        (highest to lowest eigenvalue). Shape (..., 3, 3), columns are eigenvectors.
+        """
+        if 'eps_eigvecs' in self.keys():
+            return self.maps['eps_eigvecs']
+        else:
+            eigvals, eigvecs = eig_decomp(self.eps_sample)
+            self.add_map('eps_eigvals', eigvals)
+            self.add_map('eps_eigvecs', eigvecs)
+            return eigvecs
+
     # TODO - make multiphase - store C map for each voxel
     def get_stress(self, stiffness_tensor, phase_id):
         """
@@ -922,6 +1145,183 @@ class TensorMap:
             self.add_map('sig_mises', sig_mises_map)
             return sig_mises_map
 
+    @property
+    def sig_eigvals(self):
+        """
+        The per-voxel eigenvalues of sig_sample, sorted from highest to lowest.
+        Shape (..., 3)
+        """
+        if 'sig_eigvals' in self.keys():
+            return self.maps['eps_eigvals']
+        else:
+            eigvals, eigvecs = eig_decomp(self.sig_sample)
+            self.add_map('sig_eigvals', eigvals)
+            self.add_map('sig_eigvecs', eigvecs)
+            return eigvals
+
+    @property
+    def sig_eigvecs(self):
+        """
+        The per-voxel eigenvectors of eps_sample, sorted to match eps_eigvals
+        (highest to lowest eigenvalue). Shape (..., 3, 3), columns are eigenvectors.
+        """
+        if 'eps_eigvecs' in self.keys():
+            return self.maps['sig_eigvecs']
+        else:
+            eigvals, eigvecs = eig_decomp(self.sig_sample)
+            self.add_map('sig_eigvals', eigvals)
+            self.add_map('sig_eigvecs', eigvecs)
+            return eigvecs
+
+    def grain_mean_tensor(self, map_name='eps_sample', stat='mean', weights=None,
+                          nsigma=3.0, n_clip=2, min_voxels=1, symmetrise=True,
+                          to_crystal=False, equivalent=None, prefix=None):
+        """Per-grain mean of a tensor map, and each voxel's residual from it.
+
+        The strain analogue of mis2mean. Works on any (NZ, NY, NX, ...) tensor map -
+        eps_sample, sig_sample, eps_crystal, whatever - grouped by the labels map.
+
+        Unlike orientations, symmetric tensors live in a flat vector space, so the
+        grain mean really is just the arithmetic mean. No fundamental zone, no
+        quaternions. Two things do still bite:
+
+          * average eps_SAMPLE, not eps_crystal. eps_crystal = U.T eps_sample U, so
+            picking a different symmetry variant U -> U S sends eps_crystal -> S.T
+            eps_crystal S. Indexing hands each voxel an arbitrary variant, so
+            averaging eps_crystal across a grain averages over the symmetry orbit
+            and gives nonsense. eps_sample is a lab frame quantity and is variant
+            independent. Use to_crystal=True to get the crystal frame answer the
+            safe way: average in the sample frame, then rotate once with the grain
+            mean U.
+
+          * the residual is immune to d0 errors, the mean is not. eps is measured
+            relative to the reference unitcell, so a wrong d0 adds a constant
+            offset to every voxel of that phase - which cancels exactly when you
+            subtract the grain mean. So the residual map is trustworthy even when
+            the absolute strain is not.
+
+        map_name  : any map with shape (NZ, NY, NX, ...). Fetched with getattr, so
+                    lazy properties like eps_sample compute themselves on demand.
+        stat      : 'mean'    - straight (optionally weighted) arithmetic mean
+                    'clipped' - iteratively reject voxels more than nsigma robust
+                                deviations from the mean, in Frobenius distance.
+                                Frame covariant, and the one to use on noisy maps.
+                    'median'  - componentwise median. Outlier resistant but NOT
+                                rotation covariant, so treat it as a pragmatic
+                                estimate rather than a tensor.
+        weights   : optional (NZ, NY, NX) weights, e.g. peak counts or 1/sigma**2.
+        min_voxels: grains with fewer valid voxels get NaN rather than a mean of one.
+        symmetrise: force (T + T.T)/2 before averaging.
+        to_crystal: also rotate the grain mean into the crystal frame using mean_U
+                    (run get_mis2mean first). Stores <prefix>_grain_crystal.
+        equivalent: 'strain' or 'stress' for the scalar measure. Inferred from
+                    map_name if left as None.
+
+        Adds, with prefix defaulting to map_name:
+            <prefix>_grain      (..., 3, 3) grain mean, broadcast to every voxel
+            <prefix>_res        (..., 3, 3) voxel minus grain mean
+            <prefix>_res_eq     (...)       equivalent scalar of the residual
+            <prefix>_res_hydro  (...)       hydrostatic part of the residual
+        ("_res" and not "_dev", to avoid colliding with eps_devia, which is the
+        deviatoric part of the strain and a completely different thing.)
+
+        Returns a dict with per-grain labels, means, voxel counts and residual RMS.
+        """
+        if 'labels' not in self.keys():
+            raise KeyError("No 'labels' map in self.maps to group voxels by!")
+
+        T = np.asarray(getattr(self, map_name), dtype=float)
+        shape = tuple(self.shape)
+        tail = T.shape[3:]
+        is_33 = tail == (3, 3)
+        if prefix is None:
+            prefix = map_name
+        if equivalent is None:
+            equivalent = 'stress' if map_name.startswith('sig') else 'strain'
+
+        if symmetrise and is_33:
+            T = 0.5 * (T + np.swapaxes(T, -1, -2))
+
+        labels = self.labels
+        axes = tuple(range(3, T.ndim))
+        valid = (labels >= 0) & np.isfinite(T).all(axis=axes)
+
+        ulabels, inverse = np.unique(labels[valid], return_inverse=True)
+        inverse = inverse.ravel()
+        ng = ulabels.size
+        ncomp = int(np.prod(tail)) if tail else 1
+        flat = T[valid].reshape(-1, ncomp)
+
+        w = np.ones(len(flat)) if weights is None else np.asarray(weights)[valid].astype(float)
+        keep = np.ones(len(flat), dtype=bool)
+
+        def weighted_mean(mask):
+            ww = np.where(mask, w, 0.0)
+            wsum = np.bincount(inverse, weights=ww, minlength=ng)
+            acc = np.stack([np.bincount(inverse, weights=ww * flat[:, k], minlength=ng)
+                            for k in range(ncomp)], axis=-1)
+            with np.errstate(invalid='ignore', divide='ignore'):
+                out = acc / wsum[:, None]
+            out[wsum <= 0] = np.nan
+            return out, wsum
+
+        if stat == 'median':
+            order = np.argsort(inverse, kind='stable')
+            edges = np.searchsorted(inverse[order], np.arange(ng + 1))
+            means = np.stack([np.median(flat[order[a:b]], axis=0)
+                              for a, b in zip(edges[:-1], edges[1:])])
+            nvox = np.bincount(inverse, minlength=ng).astype(float)
+        else:
+            means, _ = weighted_mean(keep)
+            if stat == 'clipped':
+                for _ in range(n_clip):
+                    d = np.sqrt(((flat - means[inverse]) ** 2).sum(axis=1))
+                    # robust scale per grain: 1.4826 * median absolute distance
+                    order = np.argsort(inverse, kind='stable')
+                    edges = np.searchsorted(inverse[order], np.arange(ng + 1))
+                    scale = np.array([np.median(d[order[a:b]]) if b > a else 0.0
+                                      for a, b in zip(edges[:-1], edges[1:])])
+                    scale = np.maximum(1.4826 * scale, 1e-12)
+                    keep = d <= nsigma * scale[inverse]
+                    # never clip a grain out of existence
+                    nk = np.bincount(inverse, weights=keep.astype(float), minlength=ng)
+                    keep |= (nk < 3)[inverse]
+                    means, _ = weighted_mean(keep)
+            elif stat != 'mean':
+                raise ValueError("stat must be 'mean', 'clipped' or 'median'")
+            nvox = np.bincount(inverse, weights=keep.astype(float), minlength=ng)
+
+        means[nvox < min_voxels] = np.nan
+        means = means.reshape((ng,) + tail)
+
+        grain = np.full(shape + tail, np.nan)
+        grain[valid] = means[inverse]
+        res = T - grain
+
+        self.add_map(prefix + '_grain', grain)
+        self.add_map(prefix + '_res', res)
+
+        rms = np.full(ng, np.nan)
+        if is_33:
+            eq = _equivalent(res, equivalent)
+            hyd = np.trace(res, axis1=-2, axis2=-1) / 3.0
+            self.add_map(prefix + '_res_eq', eq)
+            self.add_map(prefix + '_res_hydro', hyd)
+            good = valid & np.isfinite(eq)
+            rms = np.sqrt(np.bincount(inverse[good[valid]], weights=eq[good] ** 2, minlength=ng)
+                          / np.maximum(np.bincount(inverse[good[valid]], minlength=ng), 1))
+
+        if to_crystal:
+            if 'mean_U' not in self.keys():
+                raise KeyError("to_crystal needs 'mean_U' - run get_mis2mean() first")
+            Um = self.mean_U
+            self.add_map(prefix + '_grain_crystal',
+                         np.einsum('...ji,...jk,...kl->...il', Um, grain, Um))
+
+        out = {'labels': ulabels, 'mean': means, 'nvoxels': nvox, 'res_rms': rms}
+        self.grain_tensors[map_name] = out
+        return out
+
     def get_meta_orix_orien(self, phase_id=0):
         """Get a meta orix orientation for all voxels of a given phase ID"""
         if phase_id in self._meta_orix_oriens.keys():
@@ -954,15 +1354,12 @@ class TensorMap:
             self._meta_orix_oriens[phase_id] = meta_orien
             return self._meta_orix_oriens[phase_id]
 
-    def get_ipf_maps(self):
-        """Calculate all IPF maps and add them to self.maps"""
+    def get_ipf_maps(self, key="tsl", backend="rgb_colors"):
+        """Calculate all IPF maps and add them to self.maps: colours of each voxel's UBI
+        with the point group of its phase (ImageD11.rgb_colors, key "tsl" or "hsv")
+        backend "orix": orix TSL colours of the meta orix orientation of each phase"""
         if 'phase_ids' not in self.keys():
             raise ValueError('No phase map to select from!')
-
-        try:
-            from orix.vector.vector3d import Vector3d
-        except ImportError:
-            raise ImportError("Missing diffpy and/or orix, can't compute orix phase!")
 
         shape = self.phase_ids.shape
 
@@ -973,20 +1370,154 @@ class TensorMap:
             if len(self.phases) == 0:
                 raise KeyError("No phases in self.phases to compute IPF colours for!")
 
-            rgb_map.shape = -1, 3
+            rgb_map = nputils.reshape_no_copy(rgb_map, -1, 3)
 
             # iterate over phases
             for phase_id in self.phases.keys():
-                phase_mask = self.phase_ids == phase_id
-                inds = np.mgrid[0:shape[0] * shape[1] * shape[2]][phase_mask.ravel()]
-                ipf_direction = Vector3d(axis)
-                rgb_flat = self.phases[phase_id].get_ipf_colour_from_orix_orien(self.get_meta_orix_orien(phase_id),
-                                                                                axis=ipf_direction)
-                rgb_map[inds] = rgb_flat
+                if backend == "orix":
+                    # same voxels as get_meta_orix_orien: this phase and a non-nan U
+                    phase_mask = (self.phase_ids == phase_id) & ~np.isnan(self.U[..., 0, 0])
+                    inds = np.mgrid[0:shape[0] * shape[1] * shape[2]][phase_mask.ravel()]
+                    rgb_flat = self.phases[phase_id].get_ipf_colour_from_orix_orien(self.get_meta_orix_orien(phase_id),
+                                                                                    axis=axis, key=key, backend=backend)
+                    rgb_map[inds] = rgb_flat
+                    continue
+                mask = (self.phase_ids == phase_id) & np.isfinite(self.UBI).all(axis=(-2, -1))
+                rgb_map[mask.ravel()] = self.phases[phase_id].get_ipf_colour_from_ubi(self.UBI[mask], axis, key)
 
-            rgb_map.shape = shape + (3,)
+            rgb_map = nputils.reshape_no_copy(rgb_map, shape + (3,))
 
             self.add_map('ipf_' + letter, rgb_map)
+
+    def get_mis2mean(self, sym_ops=None, n_iter=3, degrees=True):
+        """Per-voxel misorientation to the mean orientation of its grain (GROD).
+
+        Requires a 'labels' map and a UBI (or U) map. Loops over phase IDs so each
+        phase uses its own symmetry. Voxels with label < 0 or NaN U stay NaN.
+
+        Adds 'mis2mean' (NZ, NY, NX) and 'mean_U' (NZ, NY, NX, 3, 3) to self.maps
+        and returns the mis2mean map. Also stores per-grain GOS in self.gos
+        (dict: label -> grain orientation spread).
+
+        sym_ops : optional (Nsym, 3, 3) override, e.g. cubic_sym_ops(), applied to
+                  every phase. Default is to pull them from self.phases.
+        """
+        if 'labels' not in self.keys():
+            raise KeyError("No 'labels' map in self.maps to group voxels by!")
+
+        U = self.U
+        labels = self.labels
+        if 'phase_ids' in self.keys():
+            phase_ids = self.phase_ids
+        else:
+            phase_ids = np.zeros(self.shape, dtype=int)
+
+        mis2mean = np.full(self.shape, np.nan, dtype=float)
+        mean_U = np.full(self.shape + (3, 3), np.nan, dtype=float)
+        gos = {}
+
+        valid = (labels >= 0) & ~np.isnan(U[..., 0, 0])
+
+        for phase_id in np.unique(phase_ids[valid]):
+            ops = sym_ops if sym_ops is not None else sym_ops_from_phase(self.phases[int(phase_id)])
+            mask = valid & (phase_ids == phase_id)
+            Uv = U[mask]
+
+            ulabels, Um, inverse = grain_mean_U(Uv, labels[mask], ops, n_iter=n_iter)
+            _, angle = sym_reduce(Uv, Um[inverse], ops)
+            if degrees:
+                angle = np.degrees(angle)
+
+            mean_U[mask] = Um[inverse]
+            mis2mean[mask] = angle
+            # grain orientation spread = mean of mis2mean over each grain
+            spread = np.bincount(inverse, weights=angle) / np.bincount(inverse)
+            gos.update({int(lab): s for lab, s in zip(ulabels, spread)})
+
+        self.add_map('mean_U', mean_U)
+        self.add_map('mis2mean', mis2mean)
+        self.gos = gos
+        return mis2mean
+
+    def kam(self, radius=1, metric='box', perimeter_only=False, use_steps=False,
+            max_misori=None, same_grain=False, sym_ops=None, degrees=True,
+            map_name='kam'):
+        """Kernel average misorientation: mean disorientation to the neighbours in a
+        kernel around each voxel.
+
+        radius / metric / perimeter_only / use_steps
+            Shape of the kernel - see kernel_offsets. use_steps=True switches radius
+            to physical units and uses self.steps, so anisotropic voxels behave.
+        max_misori
+            Ignore pairs above this angle (degrees). The usual EBSD convention is
+            ~5 deg; without it, voxels next to a grain boundary get a huge KAM that
+            swamps the intragranular signal.
+        same_grain
+            Alternative to max_misori if you have a labels map: only pair voxels
+            that share a label. Cleaner, since it uses your actual segmentation
+            rather than an angle cutoff.
+        map_name
+            Where to store the result, so you can keep several kernel sizes around
+            ('kam_r1', 'kam_r3', ...).
+
+        Voxels with no valid neighbour in the kernel come back NaN.
+        """
+        U = self.U
+        shape = tuple(self.shape)
+        if 'phase_ids' in self.keys():
+            phase_ids = self.phase_ids
+        else:
+            phase_ids = np.zeros(shape, dtype=int)
+        ok = ~np.isnan(U[..., 0, 0])
+
+        if same_grain:
+            if 'labels' not in self.keys():
+                raise KeyError("same_grain=True needs a 'labels' map")
+            labels = self.labels
+            ok = ok & (labels >= 0)
+
+        steps = self.steps if use_steps else None
+        offsets = kernel_offsets(radius, metric, perimeter_only, steps)
+
+        total = np.zeros(shape)
+        count = np.zeros(shape, dtype=int)
+        cache = {}
+
+        for off in offsets:
+            if np.any(np.abs(off) >= np.array(shape)):
+                continue                          # kernel overruns the map on this axis
+            dst, src = _shift_slices(shape, off)
+            pair_ok = ok[dst] & ok[src] & (phase_ids[dst] == phase_ids[src])
+            if same_grain:
+                pair_ok &= labels[dst] == labels[src]
+            if not pair_ok.any():
+                continue
+
+            angle = np.full(pair_ok.shape, np.nan)
+            for phase_id in np.unique(phase_ids[dst][pair_ok]):
+                phase_id = int(phase_id)
+                if phase_id not in cache:
+                    cache[phase_id] = (sym_ops if sym_ops is not None
+                                       else sym_ops_from_phase(self.phases[phase_id]))
+                m = pair_ok & (phase_ids[dst] == phase_id)
+                _, a = sym_reduce(U[dst][m], U[src][m], cache[phase_id])
+                angle[m] = np.degrees(a) if degrees else a
+
+            if max_misori is not None:
+                thr = max_misori if degrees else np.radians(max_misori)
+                pair_ok &= np.nan_to_num(angle, nan=np.inf) <= thr
+
+            contrib = np.where(pair_ok, np.nan_to_num(angle), 0.0)
+            # each pair feeds both of its endpoints, which is why half the offsets suffice
+            total[dst] += contrib
+            count[dst] += pair_ok
+            total[src] += contrib
+            count[src] += pair_ok
+
+        out = np.full(shape, np.nan)
+        np.divide(total, count, out=out, where=count > 0)
+        self.add_map(map_name, out)
+        return out
 
     def to_h5(self, h5file, h5group='TensorMap'):
         """Write all maps to an HDF5 file (h5file) with a parent group h5group. Creates h5group if doesn't already exist"""
@@ -1409,37 +1940,46 @@ class TensorMap:
         return tensor_map
 
     @classmethod
-    def from_grainsinos(cls, grainsinos, method="iradon", use_gids=True, cutoff_level=0.1, steps=None):
+    def from_grainsinos(cls, grainsinos, method="iradon", use_gids=True,
+                        cutoff_level=0.1, steps=None,
+                        sf_normalisation=False, sf_norm_percentile=99, smooth_labels=False, smooth_size=5):
         """Build a TensorMap object from a list of GrainSinos.
         method is the recon that we look for inside each grainsino
-        use_gids will look for grainsino.grain.gid inside each grainsino to use as the label
-        if it can't find it, it will use the increment"""
-
-        # make empty maps container
+        use_gids will look for grainsino.grain.gid inside each grainsino to use as
+        the label; if it can't find it, it will use the increment.
+    
+        sf_normalisation : intensity normalisation scheme.
+            False (default) -> per-grain recon is mean-normalised and clipped to
+                [0, 1], and unwon pixels are zeroed at the end (original behaviour).
+            True -> recons are kept on their own (structure-factor-corrected) scale,
+                then the whole intensity map is globally rescaled and clipped. Use
+                this when the recons already carry meaningful relative intensities.
+        sf_norm_percentile : for the sf_normalisation route, the intensity percentile
+        (over nonzero voxels) that maps to 1.0; everything scales 0-1 from that and
+        values above it are clipped. E.g. 99 means the 99th-percentile voxel becomes 1.
+    
+        smooth_labels : if True, median-filter the grain label map (size=smooth_size)
+            after the greedy assignment, then regenerate the intensity/phase/UBI/IPF
+            maps from the smoothed labels. Off by default.
+    
+        With sf_normalisation=False and smooth_labels=False this reproduces the
+        original from_grainsinos output.
+        """
         maps = dict()
-
-        # make empty phases container
         phases = dict()
-
-        # get the labels for each grain
+        
+        # labels for each grain
         grain_labels = [inc for inc, _ in enumerate(grainsinos)]
         if use_gids:
             try:
                 grain_labels = [gs.grain.gid for gs in grainsinos]
             except AttributeError:
                 print("Some/all GIDs are missing! Using increments instead:")
-
-        # check that each grain has a reference unitcell
-        # if it doesn't, 
-
-        # work out the phase for each grain to decide how many phases we have
-        # use a set to remove duplicate phases
-        # if this fails, we can't continue
+        
+        # phases (set removes duplicates)
         try:
             phase_set = {gs.grain.ref_unitcell for gs in grainsinos}
             phases_list = list(phase_set)
-
-            # add the phases we found to the phases dictionary
             for phase_inc, phase in enumerate(phases_list):
                 phases[phase_inc] = phase
         except NameError:
@@ -1447,122 +1987,210 @@ class TensorMap:
         
         if not all([method in gs.recons for gs in grainsinos]):
             raise AttributeError("Not all grainsinos have the method you specified! Check if your reconstructions worked")
-
-        # work out the phase ID for each grain
+        
         phase_ids = [phases_list.index(gs.grain.ref_unitcell) for gs in grainsinos]
-
-        # construct the maps in reconstruction space
-        # we will convert them all at the end before adding
-
+        
         map_shape = grainsinos[0].recons[method].shape
-
-        # make an empty grain label map
+        
         grain_labels_map = np.full(map_shape, -1)
-
-        # make an empty intensity map
         raw_intensity_map = np.full(map_shape, cutoff_level)
-
-        # make an empty phase ID map
         phase_id_map = np.full(map_shape, -1)
-
-        # make an empty UBI map full of nan (invalid value)
         ubi_map = np.full((map_shape[:2] + (3, 3)), np.nan, float)
-
-        # check if we have IPF colours
-
-        have_ipfs = False
-        if all([all([hasattr(gs.grain, attr) for attr in ("rgb_x", "rgb_y", "rgb_z")]) for gs in grainsinos]):
-            have_ipfs = True
-
-        # IPF maps
+        
+        have_ipfs = all(
+            all(hasattr(gs.grain, attr) for attr in ("rgb_x", "rgb_y", "rgb_z"))
+            for gs in grainsinos
+        )
         if have_ipfs:
-            redx = np.zeros(map_shape)
-            grnx = np.zeros(map_shape)
-            blux = np.zeros(map_shape)
-
-            redy = np.zeros(map_shape)
-            grny = np.zeros(map_shape)
-            bluy = np.zeros(map_shape)
-
-            redz = np.zeros(map_shape)
-            grnz = np.zeros(map_shape)
-            bluz = np.zeros(map_shape)
-
-        # normalisation function
-        def norm(r):
-            m = r > r.max() * 0.2
-            return (r / r[m].mean()).clip(0, 1)
-
+            redx = np.zeros(map_shape); grnx = np.zeros(map_shape); blux = np.zeros(map_shape)
+            redy = np.zeros(map_shape); grny = np.zeros(map_shape); bluy = np.zeros(map_shape)
+            redz = np.zeros(map_shape); grnz = np.zeros(map_shape); bluz = np.zeros(map_shape)
+        
+        # normalisation of each grain's recon, selected by mode
+        if sf_normalisation:
+            def norm(r):
+                return r
+        else:
+            def norm(r):
+                m = r > r.max() * 0.2
+                return (r / r[m].mean()).clip(0, 1)
+        
+        # --- Pass 1: greedy label assignment by intensity ---
+        for label, gs in zip(grain_labels, grainsinos):
+            g_raw_intensity = norm(gs.recons[method])
+            mask = g_raw_intensity > raw_intensity_map
+            raw_intensity_map = np.where(mask, g_raw_intensity, raw_intensity_map)
+            grain_labels_map[mask] = label
+        
+        # --- optional label smoothing ---
+        if smooth_labels:
+            from scipy.ndimage import median_filter
+            grain_labels_map = median_filter(grain_labels_map, size=smooth_size)
+        
+        # --- Pass 2: (re)generate intensity / phase / UBI / IPF from final labels ---
+        raw_intensity_map = np.full(map_shape, cutoff_level)
         for label, gs, phase_id in zip(grain_labels, grainsinos, phase_ids):
             g_raw_intensity = norm(gs.recons[method])
-            g_raw_intensity_mask = g_raw_intensity > raw_intensity_map
-            g_raw_intensity_map = g_raw_intensity[g_raw_intensity_mask]
-            raw_intensity_map[g_raw_intensity_mask] = g_raw_intensity_map
-            grain_labels_map[g_raw_intensity_mask] = label
-            phase_id_map[g_raw_intensity_mask] = phase_id
-            ubi_map[g_raw_intensity_mask] = gs.grain.ubi
-
+            mask = grain_labels_map == label
+            
+            raw_intensity_map[mask] = g_raw_intensity[mask]
+            phase_id_map[mask] = phase_id
+            ubi_map[mask] = gs.grain.ubi
+            
             if have_ipfs:
-                redx[g_raw_intensity_mask] = g_raw_intensity_map * gs.grain.rgb_x[0]
-                grnx[g_raw_intensity_mask] = g_raw_intensity_map * gs.grain.rgb_x[1]
-                blux[g_raw_intensity_mask] = g_raw_intensity_map * gs.grain.rgb_x[2]
-
-                redy[g_raw_intensity_mask] = g_raw_intensity_map * gs.grain.rgb_y[0]
-                grny[g_raw_intensity_mask] = g_raw_intensity_map * gs.grain.rgb_y[1]
-                bluy[g_raw_intensity_mask] = g_raw_intensity_map * gs.grain.rgb_y[2]
-
-                redz[g_raw_intensity_mask] = g_raw_intensity_map * gs.grain.rgb_z[0]
-                grnz[g_raw_intensity_mask] = g_raw_intensity_map * gs.grain.rgb_z[1]
-                bluz[g_raw_intensity_mask] = g_raw_intensity_map * gs.grain.rgb_z[2]
-
-        raw_intensity_map[raw_intensity_map <= cutoff_level] = 0.0
-
+                gi = g_raw_intensity[mask]
+                redx[mask] = gi * gs.grain.rgb_x[0]
+                grnx[mask] = gi * gs.grain.rgb_x[1]
+                blux[mask] = gi * gs.grain.rgb_x[2]
+                redy[mask] = gi * gs.grain.rgb_y[0]
+                grny[mask] = gi * gs.grain.rgb_y[1]
+                bluy[mask] = gi * gs.grain.rgb_y[2]
+                redz[mask] = gi * gs.grain.rgb_z[0]
+                grnz[mask] = gi * gs.grain.rgb_z[1]
+                bluz[mask] = gi * gs.grain.rgb_z[2]
+                
+    # --- final intensity normalisation, selected by mode ---
+        if sf_normalisation:
+            # percentile over WON voxels only — including the cutoff_level background
+            # (usually most of the map) drags the percentile onto cutoff_level when
+            # grains are sparse, collapsing norm_scale and saturating everything to 1.
+            won = raw_intensity_map[grain_labels_map != -1]
+            norm_scale = np.percentile(won, sf_norm_percentile) if won.size else 1.0
+            raw_intensity_map = (raw_intensity_map / norm_scale).clip(0, 1)
+            raw_intensity_map[grain_labels_map == -1] = 0
+        else:
+            norm_scale = None
+            raw_intensity_map[raw_intensity_map <= cutoff_level] = 0.0
+        
         maps["intensity"] = cls.recon_order_to_map_order(raw_intensity_map)
         maps["labels"] = cls.recon_order_to_map_order(grain_labels_map)
         maps["phase_ids"] = cls.recon_order_to_map_order(phase_id_map)
         maps["UBI"] = cls.recon_order_to_map_order(ubi_map)
-
+        
         if have_ipfs:
             rgb_x_map = np.transpose((redx, grnx, blux), axes=(1, 2, 0))
             rgb_y_map = np.transpose((redy, grny, bluy), axes=(1, 2, 0))
             rgb_z_map = np.transpose((redz, grnz, bluz), axes=(1, 2, 0))
-
+            
+            if sf_normalisation:
+                rgb_x_map = (rgb_x_map / norm_scale).clip(0, 1)
+                rgb_y_map = (rgb_y_map / norm_scale).clip(0, 1)
+                rgb_z_map = (rgb_z_map / norm_scale).clip(0, 1)
+            
             maps["ipf_x"] = cls.recon_order_to_map_order(rgb_x_map)
             maps["ipf_y"] = cls.recon_order_to_map_order(rgb_y_map)
             maps["ipf_z"] = cls.recon_order_to_map_order(rgb_z_map)
-
-        # get the step size from the dataset of one of the grainsino objects
+        
         if steps is None:
             ystep = grainsinos[0].ds.ystep
             steps = (1.0, ystep, ystep)
-
+        
         tensor_map = cls(maps=maps, phases=phases, steps=steps)
-
         return tensor_map
+
+    @staticmethod
+    def _stack_pad_value(map_name, dtype):
+        """Fill value for voxels added when padding a layer to a common (NY, NX)
+        shape. These voxels lie outside that layer's reconstructed area, so they
+        take each map's 'no data' value."""
+        if map_name in ('labels', 'phase_ids'):
+            return -1
+        if np.issubdtype(dtype, np.floating):
+            if map_name == 'intensity' or map_name.startswith('ipf'):
+                return 0.0
+            return np.nan
+        return 0
+    
+    @staticmethod
+    def _rotation_axis_indices(ny, nx):
+        """Index of the rotation axis S on the map (Y, X) axes for a layer of
+        in-plane shape (ny, nx). S is at recon index shape//2; carried through the
+        single -Y flip in recon_order_to_map_order this becomes:
+          Y: ny - 1 - ny//2   (Y axis is flipped)
+          X: nx // 2           (X axis is not flipped)"""
+        return ny - 1 - ny // 2, nx // 2
+
+    @classmethod
+    def _common_recon_grid(cls, shapes):
+        """shapes: iterable of (ny, nx) per layer. Return a grid spec that places
+        the rotation axis S at a common index on each axis across all layers:
+        (before_y, after_y, before_x, after_x, out_ny, out_nx)."""
+        s = [cls._rotation_axis_indices(ny, nx) for ny, nx in shapes]
+        before_y = max(sy for sy, _ in s)
+        after_y  = max(ny - 1 - sy for (ny, _), (sy, _) in zip(shapes, s))
+        before_x = max(sx for _, sx in s)
+        after_x  = max(nx - 1 - sx for (_, nx), (_, sx) in zip(shapes, s))
+        return (before_y, after_y, before_x, after_x,
+                before_y + after_y + 1, before_x + after_x + 1)
+
+    @classmethod
+    def _pad_to_common_grid(cls, arr, grid, pad_value):
+        """Symmetric-about-S pad of a (NZ, NY, NX, ...) array onto a common grid
+        from _common_recon_grid. Leaves Z and any trailing tensor axes untouched."""
+        before_y, after_y, before_x, after_x, out_ny, out_nx = grid
+        ny, nx = arr.shape[1], arr.shape[2]
+        sy, sx = cls._rotation_axis_indices(ny, nx)
+        pad_y_before = before_y - sy
+        pad_x_before = before_x - sx
+        pad_width = [(0, 0)] * arr.ndim
+        pad_width[1] = (pad_y_before, out_ny - ny - pad_y_before)
+        pad_width[2] = (pad_x_before, out_nx - nx - pad_x_before)
+        return np.pad(arr, pad_width, mode='constant', constant_values=pad_value)
 
     @classmethod
     def from_stack(cls, tensormaps, zstep=1.0):
-        """Stack multiple TensorMaps together along Z. The order of tensormaps will determine the Z-order, lowest-index first.
-        All Tensor Maps in tensormaps must have the same phase mapping (i.e phase 0 is always the same unitcell)"""
+        """Stack multiple TensorMaps together along Z. The order of tensormaps
+        determines the Z-order, lowest-index first. All TensorMaps must share the
+        same phase mapping (i.e. phase 0 is always the same unitcell).
+
+        The in-plane (NY, NX) shape may differ between layers: a layer's recon size
+        is ``ny + pad`` (iradon) or set by ``step_grid_from_ybincens`` (PBP), and
+        ``pad`` / grid extent depend on that layer's fitted ``y0``. Small y0
+        variations therefore give slightly different layer sizes.
+
+        Every layer is reconstructed with the rotation axis S at ``shape // 2`` in
+        recon space (iradon ``output_size // 2``; PBP ``step_to_recon`` ``shape // 2``).
+        Carried through the single ``-Y`` flip in ``recon_order_to_map_order``, S
+        sits at map-Y index ``NY - 1 - NY//2`` and map-X index ``NX // 2`` (these
+        differ by one for even sizes). We pad every layer onto a common, S-aligned
+        grid before concatenating, keeping the rotation axis aligned through the
+        stack. Padded voxels take each map's 'no data' value."""
         combined_maps = {}
         tm0 = tensormaps[0]
 
         # work out what map names we have in all of our tensormaps
-        common_map_names = [map_name for map_name in tm0.keys() if all([map_name in tm.keys() for tm in tensormaps])]
+        common_map_names = [map_name for map_name in tm0.keys()
+                            if all([map_name in tm.keys() for tm in tensormaps])]
+
+        # common S-aligned in-plane grid across all layers
+        grid = cls._common_recon_grid([(tm.shape[1], tm.shape[2]) for tm in tensormaps])
 
         for map_name in common_map_names:
-            # just concatenate the maps together (defaults to first axis which is Z)
-            combined_maps[map_name] = np.concatenate([tm.maps[map_name] for tm in tensormaps])
+            pad_value = cls._stack_pad_value(map_name, tm0.maps[map_name].dtype)
+
+            # pad each layer onto the common grid, then concatenate along Z (axis 0)
+            combined_maps[map_name] = np.concatenate(
+                [cls._pad_to_common_grid(tm.maps[map_name], grid, pad_value)
+                 for tm in tensormaps], axis=0)
 
         # make the tensormap object
-        combined_tensormap = cls(maps=combined_maps, phases=tm0.phases, steps=(zstep, tm0.steps[1], tm0.steps[2]))
+        combined_tensormap = cls(maps=combined_maps, phases=tm0.phases,
+                                 steps=(zstep, tm0.steps[1], tm0.steps[2]))
         return combined_tensormap
 
     @classmethod
     def from_combine_phases(cls, tensormaps):
-        """Combine multiple mono-phase TensorMaps with different phases into one TensorMap.
-           For now, this handles grain label collisions by offsetting the grain labels of
-           subsequent tensormaps before adding"""
+        """Combine multiple mono-phase TensorMaps with different phases into one
+        TensorMap. Handles grain-label collisions by offsetting the grain labels of
+        subsequent tensormaps before adding.
+
+        The in-plane (NY, NX) shape may differ between inputs: each phase is
+        reconstructed independently, so its ``pad`` / grid extent depends on that
+        phase's fitted ``y0`` (see from_stack). We pad every input onto a common,
+        S-aligned grid before overlaying. Because padded voxels take each map's
+        'no data' value, padded phase_ids become -1 and so never overwrite a real
+        voxel from another phase. Z must already match across inputs (same physical
+        layers, different phases)."""
         combined_maps = {}
         tm0 = tensormaps[0]
 
@@ -1571,51 +2199,64 @@ class TensorMap:
             if len(tm.phases) > 1:
                 raise ValueError("Each input TensorMap should only have one phase!")
 
+        # Z (axis 0) must match; only NY/NX are reconciled by padding
+        if len({tm.shape[0] for tm in tensormaps}) > 1:
+            raise ValueError("All input TensorMaps must have the same number of Z layers!")
+
         # combine phases
         combined_phases = {inc: tm.phases[0] for inc, tm in enumerate(tensormaps)}
 
         # work out what map names we have in all of our tensormaps
-        common_map_names = [map_name for map_name in tm0.keys() if all([map_name in tm.keys() for tm in tensormaps])]
+        common_map_names = [map_name for map_name in tm0.keys()
+                            if all([map_name in tm.keys() for tm in tensormaps])]
+
+        # common S-aligned in-plane grid, then pad every common map of every input
+        # onto it up front (so phase_ids padded to -1 correctly marks 'no data')
+        grid = cls._common_recon_grid([(tm.shape[1], tm.shape[2]) for tm in tensormaps])
+        padded = [
+            {name: cls._pad_to_common_grid(tm[name], grid,
+                                           cls._stack_pad_value(name, tm[name].dtype))
+             for name in common_map_names}
+            for tm in tensormaps
+        ]
 
         for map_name in common_map_names:
-            # get the base array (the first tensormap)
-            base_arr = tm0[map_name].copy()
+            # get the base array (the first tensormap), now padded
+            base_arr = padded[0][map_name].copy()
 
             # iterate over the other tensormaps
-            for tm_inc, tm in enumerate(tensormaps[1:]):
+            for tm_inc, pm in enumerate(padded[1:]):
                 tm_inc += 1  # because we start at 1:
-                # update the base array where the other tensormaps have nonzero phases
+                # update the base array where the other tensormaps have real phases
                 if map_name == 'phase_ids':
                     # we are updating the phase id map for the combined TensorMap
                     # so the new array we put in is just the tm_inc
-
                     new_arr = tm_inc
                 elif map_name == 'labels':
-                    # for now, we need to make sure there's no collisions between grain IDs
-                    # for now we are shifting grain labels of subsequent maps
+                    # avoid collisions between grain IDs by shifting subsequent maps
                     # get the highest current grain ID
                     max_prev_gid = np.max(base_arr)
 
-                    # make a version of labels for this tensormap that's shifted by max_prev_gid + 1
-                    shifted_labels = tm['labels'].copy()
-                    shifted_labels = np.where(shifted_labels > -1, shifted_labels + (max_prev_gid + 1), shifted_labels)
+                    # make a version of labels for this tensormap shifted by max_prev_gid + 1
+                    shifted_labels = pm['labels'].copy()
+                    shifted_labels = np.where(shifted_labels > -1,
+                                              shifted_labels + (max_prev_gid + 1),
+                                              shifted_labels)
 
-                    # make sure that aside from -1, no grain labels intersect between base_arr and the shifted labels we will introduce
-                    assert len(np.intersect1d(np.unique(base_arr)[1:], np.unique(shifted_labels)[1:])) == 0
+                    # aside from -1, no grain labels should intersect
+                    assert len(np.intersect1d(np.unique(base_arr)[1:],
+                                              np.unique(shifted_labels)[1:])) == 0
 
                     new_arr = shifted_labels
                 else:
-                    new_arr = tm[map_name]
+                    new_arr = pm[map_name]
 
                 # selectively overwrite base_arr with new_arr
-                # the array slicing stuff below is to allow arbitrary rightward broadcasting
-                # phase_id is (NZ, NY, NX) but base_arr might be UBI for example (NZ, NY, NX, 3, 3)
-                # Numpy can auto-broadcast leftwards (e.g (NZ, NY, NX) to (3, 3, NZ, NY, NX))
-                # but not rightwards!
-                # so we need to slice like this (NZ, NY, NX)[..., np.newaxis, np.newaxis]
-                # In Python 2, slicing grammar is different, so we can't invoke ... directly inside a tuple
-                base_arr = np.where((tm['phase_ids'] > -1)[(Ellipsis,) + (np.newaxis,) * (base_arr.ndim - 3)], new_arr,
-                                    base_arr)
+                # rightward-broadcast the (NZ, NY, NX) phase mask over any trailing
+                # tensor axes: (NZ, NY, NX)[..., np.newaxis, np.newaxis]
+                base_arr = np.where(
+                    (pm['phase_ids'] > -1)[(Ellipsis,) + (np.newaxis,) * (base_arr.ndim - 3)],
+                    new_arr, base_arr)
 
             combined_maps[map_name] = base_arr
 

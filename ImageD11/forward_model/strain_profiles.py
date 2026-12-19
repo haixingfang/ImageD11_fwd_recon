@@ -98,6 +98,9 @@ def profiles(obs, limits, start, initial, coords, jac, ids, basis, occupancy, co
     local = np.empty(width_j)
     for row in range(len(result)):
         i = start + row
+        amplitude = 1.
+        if obs.shape[1] == 8:
+            sw, sf, ss, amplitude = obs[i, 4:8]
         for j in range(limits[i, 0], limits[i, 1]):
             if abs((initial[j, 1] - obs[i, 1] + 180.) % 360. - 180.) > angle:
                 continue
@@ -108,7 +111,7 @@ def profiles(obs, limits, start, initial, coords, jac, ids, basis, occupancy, co
             w = (obs[i, 1] - coords[j, 1] + 180.) % 360. - 180.
             f = (obs[i, 2] - coords[j, 2])/sf
             s = (obs[i, 3] - coords[j, 3])/ss
-            beam = math.exp(-0.5*(t*t + f*f + s*s))
+            beam = amplitude*math.exp(-0.5*(t*t + f*f + s*s))
             if width == 0.:
                 rocking = math.exp(-0.5*(w/sw)**2)
                 slope = rocking*w/(sw*sw)

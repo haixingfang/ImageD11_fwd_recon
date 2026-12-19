@@ -5,7 +5,7 @@ import numpy as np #, numba
 import scipy.ndimage 
 import hdf5plugin, h5py, fabio
 from ImageD11 import cImageD11, sparseframe, blobcorrector, \
-    parameters, transform
+    parameters, transform, nputils
 import pylab as pl
 
 # Timer (could be a decorator ...)
@@ -213,8 +213,8 @@ class radial(imgfilt):
         xp, yp = c.make_pixel_lut( dims )
         t, e = transform.compute_tth_eta( (xp.ravel(), yp.ravel()),
                                       **p.parameters )
-        t.shape=dims
-        e.shape=dims
+        t = nputils.reshape_no_copy(t, dims)
+        e = nputils.reshape_no_copy(e, dims)
         return t, e
 
     def make_lut( self, itth, eta ):
@@ -245,10 +245,8 @@ class maskcut(imgfilt):
         if self.output is None:
             self.output = np.empty( input.shape, np.uint8)
         sigma = self.sigma
-        m, s = cImageD11.array_mean_var_msk(input.ravel(), self.output.ravel(), 
-                                            cut=self.sigma,
-                                            n = 4,
-                                            verbose=0)
+        m, s = cImageD11.array_mean_var_msk(input.ravel(), self.output.ravel(),
+                                            4, self.sigma, 0)
         return self.output
 
 

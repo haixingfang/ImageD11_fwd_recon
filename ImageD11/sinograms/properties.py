@@ -389,14 +389,20 @@ class pks_table:
         ipk = np.empty(npk.shape[0] + 1, int)
         ipk[0] = 0
         ipk[1:] = np.cumsum(npk[:, 0])
-        self.ipk = self.share("ipk", ipk)
         # pointers to r/c positions
         rpk = np.empty(npk.shape[0] + 1, int)
         rpk[0] = 0
         rpk[1:] = np.cumsum(npk[:, 1] + npk[:, 2])
-        self.rpk = self.share("rpk", rpk)
-        self.pk_props = self.share("pk_props", shape=(5, s[0]), dtype=np.int64)
-        self.rc = self.share("rc", shape=(3, s[1] + s[2]), dtype=np.int64)
+        if self.use_shm:
+            self.ipk = self.share("ipk", ipk)
+            self.rpk = self.share("rpk", rpk)
+            self.pk_props = self.share("pk_props", shape=(5, s[0]), dtype=np.int64)
+            self.rc = self.share("rc", shape=(3, s[1] + s[2]), dtype=np.int64)
+        else:
+            self.ipk = ipk
+            self.rpk = rpk
+            self.pk_props = np.zeros((5, s[0]), np.int64)
+            self.rc = np.zeros((3, s[1] + s[2]), np.int64)
 
     def export(self):
         return {name: self.shared[name].export() for name in self.shared}
@@ -539,21 +545,39 @@ class pks_table:
         self.nlabel, self.glabel = cc
         return cc
 
-    def pk2dmerge(self, omega, dty, scale_factor=None):
+    def pk2dmerge(self, omega, dty, scale_factor=None, omega_wraps=False,
+                 omega0=0.0):
         """
         creates a dictionary of the 3D peaks
         scale_factor: provide scale_factor with same shape as omega/dty
+        omega_wraps: average omega on the circle rather than linearly. Set this
+            when the scan turns more than once, so that the same peak is seen at
+            1 and 361 degrees and omega has been folded into 0-360. See
+            numbapkmerge. dty is a translation and is never treated this way.
+        omega0: the low edge of the range to fold the result into, i.e.
+            ds.obinedges[0]. The running mean itself can land anywhere,
+            depending on which contribution happened to seed it, so without
+            this the same peak's omega could come out order-dependent, one
+            full turn away from where its own frames are (obinedges[0] is
+            usually not 0: see guessbins/bin_phase). Only used when
+            omega_wraps; ignored otherwise. Default 0.0 folds into [0, 360),
+            matching the plain omega % 360 this replaces.
         """
         assert omega.shape == dty.shape
         assert omega.size > self.pk_props[4].max()
 
         out = np.zeros((7, self.nlabel), float)
         
-        n = numbapkmerge(self.glabel, self.pk_props, omega, dty, out, scale_factor=scale_factor)
+        n = numbapkmerge(self.glabel, self.pk_props, omega, dty, out,
+                         scale_factor=scale_factor, omega_wraps=omega_wraps)
+        if omega_wraps:
+            omegapk = (out[4] - omega0) % 360.0 + omega0  # mean, back in range
+        else:
+            omegapk = out[4] / out[1]
         allpks = {
             "s_raw": out[2] / out[1],
             "f_raw": out[3] / out[1],
-            "omega": out[4] / out[1],
+            "omega": omegapk,
             "Number_of_pixels": out[0],
             "sum_intensity": out[1],
             "dty": out[5] / out[1],
@@ -569,7 +593,8 @@ class pks_table:
         s1, sI, srI, scI, frm = self.pk_props
         s_raw, f_raw, omegapk, dtypk = n_pk2d( s1, sI, srI, scI, frm, omega, dty )
         if scale_factor is not None:
-            sI = sI * scale_factor.flat[frm]
+            # frm may be a float column: fancy indexing needs an int
+            sI = sI * scale_factor.flat[frm.astype(np.intp)]
         allpks = {
             "s_raw": s_raw,
             "f_raw": f_raw,
@@ -578,6 +603,7 @@ class pks_table:
             "Number_of_pixels": s1,
             "sum_intensity": sI,
             "spot3d_id": self.glabel,
+            "frm": frm
         }
         return allpks
 
@@ -616,36 +642,59 @@ if 0:
 
 
 @numba.njit
-def numbapkmerge(labels, pks, omega, dty, out, scale_factor=None):
+def numbapkmerge(labels, pks, omega, dty, out, scale_factor=None, omega_wraps=False):
     """
     for N 2D peaks:
     labels: spot3(4)d_id label of each 2D peak
     pks: pk_props: (5, N) array of (s1, sI, srI, scI, frm) for each 2D peak
     omega, dty, scale_factor: arrays of shape ds.shape (sinogram shape) - indexed by frm
+    omega_wraps: the scan turns more than once, so omega is an angle mod 360 and
+        a peak can have contributions at 1 and 359 degrees. With it set, out[4]
+        holds the running weighted mean angle instead of the weighted sum,
+        updated in the form of Welford's online mean:
+
+            mean += (w / W) * (o - mean)       W = sum of the weights so far
+
+    (B. P. Welford, Technometrics 4(3) 419-420, 1962; Knuth, The Art of Computer
+    Programming Vol 2, 3rd ed, p.232.) Welford's reason is numerical; ours is
+    structural: the update needs the difference o - mean, so that difference can
+    be taken the short way round the circle, and the running mean itself is the
+    reference the unwrapping is measured against. dty is a translation and is
+    never treated as an angle. A cluster spanning more than 180 degrees has no
+    mean angle; nothing here detects that.
     """
     # loop over each 2D peak
     for k in range(len(labels)):
         # get the frame ID of the peak
-        
-        frm = pks[4, k]
+        frm = int(pks[4, k])       # frm may be a float column, index with int
         o = omega.flat[frm]
         y = dty.flat[frm]
+        wt = pks[1, k]  # sI, the weight, only used by the circular mean below
         if scale_factor is not None:
             scale = scale_factor.flat[frm]
+            wt = wt * scale
         j = labels[k]
         out[0, j] += pks[0, k]  # s1 == number of pixels in a peak
         if scale_factor is not None:
             out[1, j] += pks[1, k] * scale  # sI == sum of the intensity
             out[2, j] += pks[2, k] * scale  # srI === sum of intensity * row
             out[3, j] += pks[3, k] * scale  # scI === sum of intensity * column
-            out[4, j] += o * pks[1, k] * scale
             out[5, j] += y * pks[1, k] * scale
         else:
             out[1, j] += pks[1, k]  # sI == sum of the intensity
             out[2, j] += pks[2, k]  # srI === sum of intensity * row
             out[3, j] += pks[3, k]  # scI === sum of intensity * column
-            out[4, j] += o * pks[1, k]
             out[5, j] += y * pks[1, k]
+        if omega_wraps:
+            if out[6, j] == 0:
+                out[4, j] = o  # the first contribution seeds the reference angle
+            else:
+                d = ((o - out[4, j] + 180.0) % 360.0) - 180.0  # short way round
+                out[4, j] += (wt / out[1, j]) * d
+        elif scale_factor is not None:
+            out[4, j] += o * pks[1, k] * scale
+        else:
+            out[4, j] += o * pks[1, k]
         out[6, j] += 1  # s0 == number of 2D peaks
     return k
 
@@ -798,8 +847,8 @@ def process(qin, qshm, qout, hname, dsfilename, options):
     """
     Worker process.
         qin : gives a block of scans from qin to label (start, end)
-        qshm : gives us shared memory to store/return results
-        qout : numbers of overlaps
+        qshm : gives us the (ipk, rpk) pointers into the parent's table
+        qout : numbers of overlaps, then (row, pk_props, rc) for each row
         hname = sparse pixels
         dsfilename = load omega
         options (passed through)
@@ -830,23 +879,17 @@ def process(qin, qshm, qout, hname, dsfilename, options):
         # number of pair overlaps required for the big matrix
         qout.put((i, len(mypks[i][0]), n1, n2))
         prev = scan
-    # Now we are waiting for the shared memory to save the results
-    shm = qshm.get()
-    pkst = pks_table.fromSHM(shm)
-    ip = pkst.ipk
-    rc = pkst.rc
-    # For each row, save our local results
+    # Now we are waiting for the parent to allocate the table
+    ip, rpk = qshm.get()
+    # For each row, send our local results back to the parent
     for i in range(start, end + 1):
         if (i == start) and (i > 0):
             # will be done by the previous worker
             continue
-        # now copy our results to shared memory. First the peaks:
-        pkst.pk_props[:, ip[i] : ip[i + 1]] = mypks[i]
-        #
-        # find the unique starting id for each frame:
-        # Where to store these in the shared memory
-        s = ipstart = pkst.rpk[i]
-        ipend = pkst.rpk[i + 1]
+        # this row's block of the rc array, indexed from 0
+        s = ipstart = 0
+        ipend = rpk[i + 1] - rpk[i]
+        rc = np.empty((3, ipend), np.int64)
         #
         if 0:  # debugging
             n1 = sum(pii[i][k][0] for k in pii[i])
@@ -872,9 +915,8 @@ def process(qin, qshm, qout, hname, dsfilename, options):
             rc[1, s:e] = ip[row2] + pkid[row2][frame2] + ijn[:, 1] - 1  # row
             rc[2, s:e] = ijn[:, 2]  # num pixels
             s = e
-        if i == 0:
-            continue  # no pairs to previous row exit
-        for (row1, frame1, row2, frame2), (npairs, ijn) in pij[i].items():
+        # row 0 has no pairs to a previous row
+        for (row1, frame1, row2, frame2), (npairs, ijn) in pij.get(i, {}).items():
             if npairs == 0:
                 continue
             assert (row1 == i) and (row2 == i - 1)
@@ -884,6 +926,11 @@ def process(qin, qshm, qout, hname, dsfilename, options):
             rc[1, s:e] = ip[row2] + pkid[row2][frame2] + ijn[:, 1] - 1  # row
             rc[2, s:e] = ijn[:, 2]  # num pixels
             s = e
+        assert s == ipend
+        qout.put((i, mypks.pop(i), rc))
+        del rc
+        pii.pop(i)
+        pij.pop(i, None)
     qout.put(start)
 
 
@@ -913,17 +960,23 @@ def goforit(ds, sparsename, options):
         ks, P = compute_storage(out)
         assert len(ks) == len(ds.scans)
         mem = pks_table(P)
-        shm = mem.export()
-        # workers fill the shared memory
+        # workers send their rows back, we copy them into the table
         for i in range(options["nproc"]):
-            qshm.put(shm)
+            qshm.put((mem.ipk, mem.rpk))
         dones = set()
-        for i in tqdm.tqdm(range(options["nproc"])):
-            # check done
-            f = qresult.get()
-            dones.add(f)
-            if len(dones) == options["nproc"]:
-                break
+        rows = set()
+        with tqdm.tqdm(total=len(ds.scans)) as pbar:
+            while len(dones) < options["nproc"]:
+                ans = qresult.get()
+                if not isinstance(ans, tuple):
+                    dones.add(ans)
+                    continue
+                i, pks, rc = ans
+                mem.pk_props[:, mem.ipk[i] : mem.ipk[i + 1]] = pks
+                mem.rc[:, mem.rpk[i] : mem.rpk[i + 1]] = rc
+                rows.add(i)
+                pbar.update(1)
+        assert len(rows) == len(ds.scans)
     return out, ks, P, mem
 
 
@@ -1002,7 +1055,7 @@ def main(dsfilename, sparsefile=None, pksfile=None, options={}):
         raise
     finally:
         if rmem is not None:
-            print("Trying to clean up shared memory")
+            print("Freeing peak table")
             del rmem
     return
 
@@ -1018,8 +1071,6 @@ if __name__ == "__main__":
 
     main(dsname, sparsename, pkname, options)
 
-    print("Your stuff left in shm:")
-    os.system("ls -l /dev/shm | grep %s" % (os.environ["USER"]))
     print("... all done")
 
 

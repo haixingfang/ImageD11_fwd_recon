@@ -16,17 +16,47 @@ I have therefore defined the reference frames in the following way:
    Origin is the rotation axis
    The rotation axis is translated by dty.
    The sample frame rotates with omega
-   This translates with dty and rotates with omega, CW about the rotation axis (looking top down).
+   This translates with dty and rotates with omega, CCW about the rotation axis (looking top down).
    This has the rotation axis at its origin.
    y0 is the true value of dty when the rotation axis intersects the beam.
 
 3. Step space
-   This is simply an integer discretisation of the sample frame.
+   An integer discretisation of the sample frame, in units of ystep:
+       si = sx / ystep
+       sj = -sy / ystep
+   The rotation axis sits at the centre of pixel (0, 0).
 
 
 4. Reconstruction space:
-   units are (ystep), origin in corner (matches iradon output) when plotted with origin="lower", coords are (ri, rj)
+   Step space shifted so that every index is positive. Units are (ystep), coords are
+   (ri, rj), and the array is plotted with origin="lower" to match iradon output:
+       ri = si + recon_shape[0] // 2
+       rj = sj + recon_shape[1] // 2
+   As in step space, integer (ri, rj) label pixel centres, so index (0, 0) is the
+   centre of the corner pixel rather than the outer corner of the image.
 
+   Note the integer division. The rotation axis always lands exactly on index
+   (recon_shape[0] // 2, recon_shape[1] // 2), i.e. always on a pixel centre. When
+   the reconstruction has an odd size that pixel is also the geometric middle of the
+   array. When it has an even size there is no middle pixel: the geometric centre is
+   at (N - 1) / 2, and the rotation axis sits half a pixel beyond it. Any code with
+   its own opinion about where the centre of a volume is has to be told which
+   convention we use, or it will be half a pixel out for even sizes. ASTRA is one
+   such case, as it centres its volume on (N - 1) / 2.
+
+5. Sinogram rows (dty and dtyi):
+   dtyi is an integer discretisation of the dty motor values, counted from ymin:
+       dtyi = round((dty - ymin) / ystep)
+   As above, an integer dtyi labels the centre of a dty bin, so dtyi_to_dty returns
+   bin centres and matches ds.ybincens.
+
+   The rotation axis is usually not on the middle row of the sinogram, because y0 is
+   rarely exactly at the centre of the scanned dty range. sino_shift_and_pad returns the
+   shift that moves it there, against the same ny // 2 convention as above:
+       shift = ny // 2 - (y0 - ymin) / ystep
+   The reconstruction routines treat sinogram row r as lying at (r - ny // 2 + shift)
+   relative to the rotation axis, so this puts the axis at 0 as intended. Using ny / 2
+   here instead would place the axis half a pixel off for odd ny.
 
 Diagrams are below, S indicates the rotation axis
 
@@ -64,15 +94,16 @@ Step space:
               -ve
 
 
-Reconstruction space (iradon output when plotted with origin="lower"):
-
+Reconstruction space (iradon output when plotted with origin="lower").
+S is at (recon_shape[0] // 2, recon_shape[1] // 2), and each label marks a pixel
+centre, so (0, 0) is the centre of the lower-left pixel:
+ 
    ^
    |
- i |      S
+ i |      S = (recon_shape[0] // 2, recon_shape[1] // 2)
    |
 (0, 0) ------->
          j
-
 
 """
 from functools import partial
@@ -300,9 +331,9 @@ def fit_sine_wave(omega, dty, initial_guess, weights=None):
     return sx_out, sy_out, y0_out
 
 
-def sx_sy_y0_from_dty_omega(dty, omega, weights=None):
+def sx_sy_y0_from_dty_omega(dty, omega, y0=0, weights=None):
     """Fits sine wave to dty vs omega plot, extracts sx, sy, y0"""
-    initial_guess = (0.5, 0.5, 0)
+    initial_guess = (0.5, 0.5, y0)
 
     sx, sy, y0 = fit_sine_wave(omega, dty, initial_guess, weights=weights)
 
@@ -471,12 +502,14 @@ def sino_shift_and_pad(y0, ny, ymin, ystep):
     Which should be double the shift
     """
     # get the middle row of the sinogram in pixel space
-    ymid_px = ny/2
+    ymid_px = ny//2
     # get the value of y0 in pixel space
     # this is the same as dty_to_dtyi without rounding
     y0_px = (y0 - ymin)/ystep
     shift = ymid_px - y0_px
     pad = np.ceil(np.abs(shift) * 2).astype(int) + 1
+    if (ny + pad) % 2 == 0:      # keep the reconstruction odd-sized
+        pad += 1
     return shift, pad
 
 
@@ -507,8 +540,30 @@ def step_grid_from_ybincens(ybincens, step_size, gridstep, y0):
     y_largest = np.max(np.abs([y_min, y_max]))
     y_min = -y_largest
     y_max = y_largest
-    y_min_int = np.floor(y_min/step_size).astype(int)
     y_max_int = np.ceil(y_max/step_size).astype(int)
+    # Round the half extent up to a whole number of gridsteps. Without this the
+    # last point can land short of +y_max_int for gridstep > 1, leaving the grid
+    # asymmetric about the rotation axis: (0, 0) is then no longer a grid point
+    # and no longer the centre, so step_to_recon (which puts S at shape // 2)
+    # disagrees with the index the map is actually stored at. Rounding up only
+    # ever grows the grid, and is a no-op for gridstep = 1.
+    y_max_int = int(np.ceil(y_max_int / float(gridstep)) * gridstep)
+    y_min_int = -y_max_int
     ints = range(y_min_int, y_max_int + 1, gridstep)
     step_points = [(si, sj) for si in ints for sj in ints]
     return step_points
+
+
+def recon_bins(ybincens, ymin, ystep, y0):
+    """Bin edges for the padded/shifted reconstruction, in sample-frame
+    units (i.e. distance from the rotation axis S), centered on S."""
+    ny = ybincens.shape[0]
+    shift, pad = sino_shift_and_pad(y0, ny, ymin, ystep)
+    n_recon = ny + pad
+    # window is [-n_recon/2, n_recon/2], centered on S
+    # by construction (that's what the shift/pad correction achieves)
+    edges = (np.arange(n_recon + 1) - n_recon / 2) * ystep
+
+    bin_centres = edges[:-1] + ystep / 2
+    
+    return edges, bin_centres

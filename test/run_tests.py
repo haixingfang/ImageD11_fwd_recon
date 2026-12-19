@@ -16,6 +16,7 @@ modules = [
     "test_localmaxlabel",
 #not a unittest    "test_overlapimage",
     "test_sparse_image",
+    "test_omega_wraps",
     "test_cImageD11",
     "gv_general.test_gv_general",
     "test_columnfile",
@@ -33,6 +34,8 @@ modules = [
     "eps_sig.test_eps",
     "test_finite_strain",
 #    "test_stress",
+    "test_synthetic_f2scan",
+    "test_f2scan_real",
     "test_fetch_data"
 ]
 

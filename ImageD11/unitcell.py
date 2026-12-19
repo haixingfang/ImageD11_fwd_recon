@@ -37,6 +37,23 @@ from scipy.spatial.transform import Rotation as ScipyRotation
 from ImageD11.parameters import parameters, AnalysisSchema
 
 
+def _inv3(m):
+    """Closed-form 3x3 inverse. Raises LinAlgError on singular, like np.linalg.inv."""
+    a, b, c = m[0]
+    d, e, f = m[1]
+    g, h, i = m[2]
+    A =  e*i - f*h
+    B = -(d*i - f*g)
+    C =  d*h - e*g
+    det = a*A + b*B + c*C
+    if det == 0.0:
+        raise np.linalg.LinAlgError("Singular matrix")
+    r = 1.0 / det
+    return np.array((
+        (A*r,            -(b*i - c*h)*r,   (b*f - c*e)*r),
+        (B*r,             (a*i - c*g)*r,  -(a*f - c*d)*r),
+        (C*r,            -(a*h - b*g)*r,   (a*e - b*d)*r)))
+
 def radians(x):
     return x* math.pi / 180.
 
@@ -104,7 +121,7 @@ def R(h, k, l):
 
 outif = {
     "P": P,
-    "A": I,
+    "A": A,
     "B": B,
     "C": C,
     "I": I,
@@ -189,15 +206,35 @@ class Phases(AnalysisSchema):
             # set the name of the unitcell from the phase name
             self.unitcells[phase_name].name = phase_name
 
+# R space groups can be on hexagonal (standard) or rhombohedral axes
+RHOMBOHEDRAL_SPACEGROUPS = (146, 148, 155, 160, 161, 166, 167)
+# relative change of the metric tensor accepted as symmetric
+METRIC_TOL = 1e-5
+
+
+def laue_misfit(g, spacegroup, cell_choice="standard"):
+    """
+    Largest change of the real space metric tensor g under the Laue class
+    rotations of spacegroup, relative to g. Zero when the cell has the symmetry.
+    """
+    from ImageD11 import sym_u
+    ops = sym_u.laue_rotations(spacegroup, cell_choice).group
+    return max(np.abs(np.dot(np.dot(o, g), o.T) - g).max() for o in ops) / np.abs(g).max()
+
+
 class unitcell:
     # Unit cell stuff
     # Generate a list of peaks from a unit cell
-    def __init__(self, lattice_parameters, symmetry="P", verbose=0, name=None):
+    def __init__(self, lattice_parameters, symmetry="P", verbose=0, name=None, sgname=None):
         """
         Unit cell class
         supply a list (tuple etc) of a,b,c,alpha,beta,gamma
         optionally a lattice symmetry, one of "P","A","B","C","I","F","R"
         or : a space group number (integer)
+        optionally sgname : an xfab space group name (cell_sg in a .par file)
+          e.g. "Fm-3m" or "R-3mr" (rhombohedral axes). It overrides symmetry
+          for the space group and the hkls.
+        With a space group, a warning is logged if the cell does not have its symmetry.
         """
         self.lattice_parameters = np.array(lattice_parameters)
         if self.lattice_parameters.shape[0] != 6:
@@ -272,6 +309,7 @@ class unitcell:
         self.ringtol = 0.001
         self.ringds = []  # a list of floats
         self.ringhkls = {}  # a dict of lists of integer hkl
+        self._rings_for = None
         # used for caching
         self.anglehkl_cache = {"ringtol": self.ringtol,
                                "B": self.B,
@@ -281,7 +319,41 @@ class unitcell:
         
         # orix stuff
         self._orix_phase = None
-    
+
+        self.sgname = sgname
+        self.cell_choice = "standard"
+        if sgname is not None:
+            self._set_sgname(sgname)
+        elif isinstance(self.symmetry, int):
+            if (self.spacegroup in RHOMBOHEDRAL_SPACEGROUPS and
+                    laue_misfit(self.g, self.spacegroup) > METRIC_TOL and
+                    laue_misfit(self.g, self.spacegroup, "rhombohedral") <= METRIC_TOL):
+                self.cell_choice = "rhombohedral"
+        if hasattr(self, "spacegroup"):
+            misfit = laue_misfit(self.g, self.spacegroup, self.cell_choice)
+            if misfit > METRIC_TOL:
+                logging.warning("Unit cell %s does not have the symmetry of space group %s (%s axes): "
+                                "the metric changes by %.2g under its rotations. Check the lattice "
+                                "parameters, or the setting (monoclinic: unique axis b)." % (
+                                    str(self.lattice_parameters), str(self.spacegroup),
+                                    self.cell_choice, misfit))
+
+    def _set_sgname(self, sgname):
+        """ Space group from an xfab name, checked against self.symmetry """
+        from xfab import sg
+        spg = sg.sg(sgname=sgname)
+        self.cell_choice = spg.cell_choice
+        if isinstance(self.symmetry, int):
+            if self.symmetry != spg.no:
+                logging.warning("Space group %d does not match %s (number %d): using %s" % (
+                    self.symmetry, sgname, spg.no, sgname))
+        else:
+            centring = "P" if spg.cell_choice == "rhombohedral" else spg.name[0]
+            if self.symmetry != centring:
+                logging.warning("Lattice %s does not match %s (lattice %s): using %s" % (
+                    self.symmetry, sgname, centring, sgname))
+        self.spacegroup = spg.no
+
     def __repr__(self):
         if (not hasattr(self, 'name')) or (self.name is None):
             return "Unitcell" + " | " + str(self.lattice_parameters) + " | " + str(self.symmetry)
@@ -381,46 +453,75 @@ class unitcell:
 
         return final_ori
 
-    def get_ipf_colour_from_orix_orien(self, orix_orien, axis=np.array([0., 0., 1.])):
-        """Gets the TSL IPF colour(s) (Nolze, 2016) in the laboratory frame from an orix orientation
-           10.1107/S1600576716012942
-           axis is an axis vector in the laboratory frame"""
+    def get_ubi_from_orix_orien(self, orix_orien):
+        """The ImageD11 ubi matrices (..., 3, 3) of an orix orientation made with
+           self.orix_phase (the inverse of get_orix_orien_fast)"""
+        U_orix = np.swapaxes(orix_orien.to_matrix(), -1, -2)
+        return np.linalg.inv(U_orix.dot(self.orix_phase.structure.lattice.recbase))
+
+    @property
+    def ipf_group(self):
+        """The point group of the space group, as a name for ImageD11.rgb_colors"""
+        from ImageD11 import rgb_colors
         try:
-            from orix.vector.vector3d import Vector3d
-            from orix.plot import IPFColorKeyTSL
-        except ImportError:
-            raise ImportError("Missing diffpy and/or orix, can't get IPF colour!")
+            spacegroup = self.spacegroup
+        except AttributeError:
+            raise AttributeError("You must initialise this unitcell with an integer spacegroup symmetry for IPF colours!")
+        return rgb_colors.spacegroup_group(spacegroup, self.cell_choice)
 
-        ipf_direction = Vector3d(axis)
-
-        ipfkey = IPFColorKeyTSL(self.orix_phase.point_group, direction=ipf_direction)
-        rgb = ipfkey.orientation2color(orix_orien)
-
-        return rgb
-
-    def get_ipf_colour_fast(self, Us, axis=np.array([0., 0., 1.])):
-        """Gets the TSL IPF colour (Nolze, 2016) in the laboratory frame for a list of U matrices
-           10.1107/S1600576716012942
+    def get_ipf_colour_from_ubi(self, ubis, axis=np.array([0., 0., 1.]), key="tsl", view="default"):
+        """IPF colours (n, 3) in the laboratory frame of ubi matrices (n, 3, 3) with the
+           point group of this unitcell: ImageD11.rgb_colors.ubi_to_rgb (MTEX 7.2 keys,
+           Nolze and Hielscher 2016, 10.1107/S1600576716012942). Each ubi uses its own metric.
            axis is an axis vector in the laboratory frame
-           optionally return the orien which is useful for IPF plotting"""
+           key is "tsl" or "hsv", view an MTEX how2plot ("default" or e.g. "+c*|+a")"""
+        from ImageD11 import rgb_colors
+        return rgb_colors.ubi_to_rgb(ubis, self.ipf_group, view, key, axis)
 
-        orien = self.get_orix_orien_fast(Us)
-
-        rgb = self.get_ipf_colour_from_orix_orien(orien, axis=axis)
-
-        return np.squeeze(rgb)
-    
-    def get_ipf_colour(self, UBs, axis=np.array([0., 0., 1.])):
-        """Gets the TSL IPF colour (Nolze, 2016) in the laboratory frame for a list of U matrices
-           10.1107/S1600576716012942
+    def get_ipf_colour_from_orix_orien(self, orix_orien, axis=np.array([0., 0., 1.]), key="tsl", view="default",
+                                       backend="rgb_colors"):
+        """IPF colour(s) (n, 3) in the laboratory frame from an orix orientation made with
+           self.orix_phase, see get_ipf_colour_from_ubi
            axis is an axis vector in the laboratory frame
-           optionally return the orien which is useful for IPF plotting"""
+           backend "orix": orix IPFColorKeyTSL (Nolze, 2016) 10.1107/S1600576716012942, key "tsl" only"""
+        if backend == "orix":
+            if key != "tsl" or view != "default":
+                raise ValueError("backend orix has only the TSL key and the default view")
+            try:
+                from orix.vector.vector3d import Vector3d
+                from orix.plot import IPFColorKeyTSL
+            except ImportError:
+                raise ImportError("Missing diffpy and/or orix, can't get IPF colour!")
 
-        orien = self.get_orix_orien(UBs)
+            ipf_direction = Vector3d(axis)
 
-        rgb = self.get_ipf_colour_from_orix_orien(orien, axis=axis)
+            ipfkey = IPFColorKeyTSL(self.orix_phase.point_group, direction=ipf_direction)
+            rgb = ipfkey.orientation2color(orix_orien)
 
-        return np.squeeze(rgb)
+            return rgb
+        axis = np.asarray(getattr(axis, "data", axis), float).ravel()
+        return self.get_ipf_colour_from_ubi(self.get_ubi_from_orix_orien(orix_orien), axis, key, view)
+
+    def get_ipf_colour_fast(self, Us, axis=np.array([0., 0., 1.]), key="tsl", view="default", backend="rgb_colors"):
+        """IPF colour(s) in the laboratory frame for a list of U matrices, with the
+           metric of this unitcell, see get_ipf_colour_from_ubi
+           axis is an axis vector in the laboratory frame
+           backend "orix": see get_ipf_colour_from_orix_orien"""
+        if backend == "orix":
+            orien = self.get_orix_orien_fast(Us)
+            return np.squeeze(self.get_ipf_colour_from_orix_orien(orien, axis, key, view, backend))
+        ubis = np.linalg.inv(np.dot(Us, self.B))
+        return np.squeeze(self.get_ipf_colour_from_ubi(ubis, axis, key, view))
+
+    def get_ipf_colour(self, UBs, axis=np.array([0., 0., 1.]), key="tsl", view="default", backend="rgb_colors"):
+        """IPF colour(s) in the laboratory frame for a list of UB matrices, see
+           get_ipf_colour_from_ubi
+           axis is an axis vector in the laboratory frame
+           backend "orix": see get_ipf_colour_from_orix_orien"""
+        if backend == "orix":
+            orien = self.get_orix_orien(UBs)
+            return np.squeeze(self.get_ipf_colour_from_orix_orien(orien, axis, key, view, backend))
+        return np.squeeze(self.get_ipf_colour_from_ubi(np.linalg.inv(UBs), axis, key, view))
 
     def tostring(self):
         """
@@ -445,15 +546,20 @@ class unitcell:
             sgnum = self.symmetry
         else:
             sgnum = None
+        # a name carries its own axes (e.g. 'R-3mr'), a number uses those found for the cell
+        cell_choice = self.cell_choice if spg is None else "standard"
         raw_peaks = tools.genhkl_all(self.lattice_parameters,
                                      0, stl_max,
                                      sgname=spg,
                                      sgno=sgnum,
+                                     cell_choice=cell_choice,
                                      output_stl=True)
         peaks = []
         for i in range(len(raw_peaks)):
             peaks.append([raw_peaks[i, 3] * 2,
                           (int(raw_peaks[i, 0]), int(raw_peaks[i, 1]), int(raw_peaks[i, 2]))])
+        # Sort the list: l (index 2) is primary, k (index 1) secondary, h (index 0) tertiary
+        peaks.sort(key=lambda x: (x[0], x[1][2], x[1][1], x[1][0]))
         self.peaks = peaks
         self.limit = dsmax
         return peaks
@@ -468,6 +574,8 @@ class unitcell:
         """
         if dsmax == self.limit and self.peaks is not None:
             return self.peaks
+        if self.sgname is not None:
+            return self.gethkls_xfab(dsmax, spg=self.sgname)
         if isinstance(self.symmetry, int):
             return self.gethkls_xfab(dsmax, spg=None)
         h = k = 0
@@ -532,7 +640,17 @@ class unitcell:
         The tolerance is the difference in d* to decide
         if two peaks overlap
         """
+        # Cache if limit and tol are the same
+        # this is called each time by assigntorings
+        # slow if we are doing pbp indexing
+        if (getattr(self, "_rings_for", None) == (limit, tol)
+                and getattr(self, "ringds", None) is not None):
+            return
         self.peaks = self.gethkls(limit + tol)  # [ ds, [hkl] ]
+        if len(self.peaks) == 0:
+            raise ValueError(
+                "No peaks found for limit=%s; try increasing limit" % (limit,)
+            )
         self.ringds = []  # a list of floats
         self.ringhkls = {}  # a dict of lists of integer hkl
         # Append first peak
@@ -546,6 +664,7 @@ class unitcell:
                 self.ringds.append(peak[0])
                 self.ringhkls[self.ringds[-1]] = [peak[1]]
         self.ringtol = tol
+        self._rings_for = (limit, tol)
 
     def ringtths(self, wavelength):
         """
@@ -601,6 +720,37 @@ class unitcell:
         else:
             val = self.anglehkl_cache[key]
         return val
+    
+    def getcoses(self, ring1, ring2, tol=1e-5):
+        """
+        Distinct cosines between hkls of ring1 and ring2, descending,
+        with 180 degree pairs removed and near-duplicates collapsed.
+
+        Cached per ring pair -- indexer.find rebuilt this on every call, and
+        it depends only on the rings and the cell.
+        """
+        key = ('coses', ring1, ring2, tol)
+        if key in self.anglehkl_cache:
+            return self.anglehkl_cache[key]
+        hkls1 = self.ringhkls[self.ringds[int(ring1)]]
+        hkls2 = self.ringhkls[self.ringds[int(ring2)]]
+        cosangles = []
+        for h1 in hkls1:
+            for h2 in hkls2:
+                cosangles.append(self.anglehkls(h1, h2)[1])
+        cosangles.sort()
+        coses = []
+        while len(cosangles) > 0:
+            a = cosangles.pop()
+            if abs(a - 1.0) < tol or abs(a + 1.0) < tol:
+                continue
+            if len(coses) == 0:
+                coses.append(a)
+                continue
+            if abs(coses[-1] - a) > tol:
+                coses.append(a)
+        self.anglehkl_cache[key] = coses
+        return coses
     
     def orient(self, ring1, g1, ring2, g2, verbose=0, crange=-1.):
         """
@@ -659,7 +809,7 @@ class unitcell:
                 h = np.dot(UBI, g2)
                 print("(%9.3f, %9.3f, %9.3f)" % (h[0], h[1], h[2]))
             self.UBI = UBI
-            self.UB = np.linalg.inv(UBI)
+            self.UB = _inv3(UBI)
             self.UBIlist.append(UBI)
             UBlist.append(self.UB)
         # trim to uniq list? What about small distortions...
@@ -702,7 +852,9 @@ class unitcell:
                 pars_dict[parname] = self.lattice_parameters[inc]
             else:
                 pars_dict[parname] = self.symmetry
-        
+        if self.sgname is not None:
+            pars_dict['cell_sg'] = self.sgname
+
         if hasattr(self, 'name') and self.name is not None:
             pars_dict['phase_name'] = self.name
         return pars_dict
@@ -834,8 +986,13 @@ def ubi_equiv(ubilist, ublist, tol=1e-8):
 
 def unitcell_from_parameters(pars):
     parnames = "_a _b _c alpha beta gamma".split()
+    try:
+        sgname = pars.get("cell_sg")  # optional
+    except KeyError:
+        sgname = None
     cell = unitcell([pars.get("cell_%s" % (s)) for s in parnames],
-                    pars.get("cell_lattice_[P,A,B,C,I,F,R]"))
+                    pars.get("cell_lattice_[P,A,B,C,I,F,R]"),
+                    sgname=sgname)
 
     return cell
 

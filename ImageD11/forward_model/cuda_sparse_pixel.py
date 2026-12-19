@@ -44,6 +44,7 @@ import ImageD11.cImageD11
 from ImageD11.forward_model import pars_conversion
 from ImageD11.forward_model import forward_model
 from ImageD11.forward_model import io
+from ImageD11.forward_model.sparse_pixel_merge import merge_sparse_pixels, get_merged_pixel_members
 
 logging.basicConfig(
     level=logging.INFO,
@@ -321,6 +322,9 @@ atexit.register(cleanup_gpu_memory)
 
 
 class SparsePixel:
+    merge_sparse_pixels = staticmethod(merge_sparse_pixels)
+    get_merged_pixel_members = staticmethod(get_merged_pixel_members)
+
     def __init__(self):
         """Initialize the CUDA kernel once"""
         try:
@@ -1150,7 +1154,8 @@ def compute_gxyz_cpu(pos, S, pixel_exp_y, pixel_exp_z, dty_positions, rot_angles
         S (numpy array): 3*3 shape
         pixel_exp_y: 1D numpy array [pixel]
         pixel_exp_z: 1D numpy array [pixel]
-        dty_positions: 1D numpy array [mm]
+        dty_positions: Scan translations [mm], retained for API compatibility.
+            As in the CUDA kernel, pos alone sets the scattering origin.
         rot_angles: 1D numpy array [deg]
         RotDet: 3*3 numpy array
         param: list of 14 parameters
@@ -1184,7 +1189,6 @@ def compute_gxyz_cpu(pos, S, pixel_exp_y, pixel_exp_z, dty_positions, rot_angles
     dety0, detz0 = param[4], param[5]
     pixelysize, pixelzsize = param[6], param[7]
     detysize, detzsize = int(param[8]), int(param[9])
-    y0 = param[10]
     flip_lr_flag, flip_ud_flag = int(param[11]), int(param[12])
     cone_beam_flag = int(param[13])
 
@@ -1202,7 +1206,6 @@ def compute_gxyz_cpu(pos, S, pixel_exp_y, pixel_exp_z, dty_positions, rot_angles
     for i in range(nr):
         dety = pixel_exp_y[i]
         detz = pixel_exp_z[i]
-        dty = dty_positions[i]
         rot = rot_angles[i]
 
         # --- rotation matrix ---
@@ -1213,8 +1216,7 @@ def compute_gxyz_cpu(pos, S, pixel_exp_y, pixel_exp_z, dty_positions, rot_angles
                           [0,  0, 1]])
 
         # --- sample position ---
-        pos_tmp = np.array([pos[0], pos[1] + dty - y0, pos[2]])
-        SamposW = np.dot(Omega, np.dot(S, pos_tmp))
+        SamposW = np.dot(Omega, np.dot(S, pos))
 
         center = np.array([Lsam2det_tr, SamposW[1], SamposW[2]])
 

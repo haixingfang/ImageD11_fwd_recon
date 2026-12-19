@@ -7,7 +7,7 @@ import logging
 import ImageD11.grain
 import ImageD11.unitcell
 import ImageD11.sinograms.properties
-from ImageD11.blobcorrector import correct_cf_with_dxdyfiles, correct_cf_with_spline, correct_cf_with_h5files
+from ImageD11.blobcorrector import get_corrector
 from ImageD11.columnfile import colfile_from_dict
 
 """
@@ -68,6 +68,34 @@ def guess_omega_step( omega, rptcut=0.02 ):
     # print('mx, avg',dv.max(), dv.mean(), guess)
     return guess
 
+def get_rotations_images(omega):
+    """Per-turn frame counts of a continuous rotation.
+
+    omega: the delivered per-frame centre angles (a mod-360 motor column, e.g.
+    diffrz_cen360). The frame-to-frame step is normalised to [-180,180) and
+    averaged, which is robust to a bad first frame and to the delivered step
+    drifting from the requested one. A turn ends each time the motor has passed
+    a whole number of 360-degree bin edges, so a frame's turn index depends only
+    on (i + 0.5) * omegastep and the first angle cancels out entirely.
+    """
+    omega = np.asarray(omega, float).ravel()
+    steps = (np.diff(omega) + 180.0) % 360.0 - 180.0
+    omegastep = steps.mean()
+    turn = np.floor((np.arange(len(omega)) + 0.5) * omegastep / 360.0).astype(np.int64)
+    return np.bincount(turn - turn.min())
+
+
+def bin_phase(values, step):
+    """Where to put the first bin centre so that the bins line up with values.
+
+    Returns the circular mean of values modulo step, in [0, step). Circular
+    because the residuals pile up at both ends when the bins are nearly right,
+    and a linear mean would then land half a step away from all of them.
+    """
+    r = (np.asarray(values).ravel() % step) * (2 * np.pi / step)
+    phase = np.arctan2(np.sin(r).mean(), np.cos(r).mean()) * step / (2 * np.pi)
+    return phase % step
+
 class DataSet:
     """One DataSet instance per detector!"""
 
@@ -105,6 +133,9 @@ class DataSet:
         "sparsefile",
         "icolfile",
         "pbpfile",
+        "y0",
+        "f2scan_dy_domega",
+        "omega_wraps",
     )
     STRINGLISTS = ("scans", "imagefiles", "sparsefiles")
     # sinograms
@@ -118,7 +149,9 @@ class DataSet:
         "frames_per_scan",
         "monitor",
         "ybinedges", "ybincens",
-        "obinedges", "obincens"
+        "obinedges", "obincens",
+        "ybin_real_mask",
+        "dty_raw"
     )
 
     def __init__(
@@ -132,6 +165,7 @@ class DataSet:
         dtymotor="dty",
         filename=None,
         analysispath=None,
+        omega_wraps=False,
     ):
         """The things we need to know to process data"""
 
@@ -167,13 +201,20 @@ class DataSet:
         self.shape = (0, 0)
         self.omega = None
         self.dty = None
+        self.dty_raw = None
         self.monitor = None
         self.monitorname = None
         self.monitor_ref = None
+        self.f2scan_dy_domega = 0
         self.ybinedges = None
         self.ybincens = None
         self.obinedges = None
         self.obincens = None
+        # Does the scan turn far enough that omega has to be averaged on the
+        # circle? Default False: a 4D peak is merged linearly. Set it True for
+        # a multi-turn scan (e.g. f2scan), or pass omega_wraps=True here. It is
+        # saved and loaded with the dataset.
+        self.omega_wraps = omega_wraps
 
         self._peaks_table = None
         self._pk2d = None
@@ -284,7 +325,10 @@ class DataSet:
         print("# Collected %d missing %d" % (self.check_images()))
         print("# Segmented %d missing %d" % (self.check_sparse()))
 
-    def import_all(self, scans=None, shape=None):
+    def import_all(self,
+                   scans=None, shape=None,
+                   guess_y0=True
+                  ):
         # collect the data
         self.import_scans(scans=scans)
         # lima frames
@@ -293,6 +337,8 @@ class DataSet:
         self.import_motors_from_master()
         self.guess_shape()
         self.guessbins()
+        if guess_y0:
+            self.guess_y0()
         # pixels per frame
         try:
             self.import_nnz()
@@ -467,6 +513,11 @@ class DataSet:
 
     def guess_shape(self):
         npts = np.sum( self.frames_per_scan )
+        # a f2scan is trimmed to a regular grid of exactly s1 frames per turn;
+        # detected from the omega column by its mod-360 turn boundaries.
+        f2scan_s1 = None
+        f2_omega_rows = []
+        f2_dty_rows = []
         if os.path.exists(self.masterfile):
             # strip [i::j] from self.scans if already there:
             seen = set()
@@ -481,7 +532,9 @@ class DataSet:
             for i, scan in enumerate(scans):
                 with h5py.File(self.masterfile, "r") as hin:
                     s = hin[scan]
-                    title = s["title"].asstr()[()]
+                    title = s["title"][()]
+                    if isinstance(title, bytes):
+                        title = title.decode()
                     # print("Scan title", title)
                     if title.split()[0] == "fscan2d":
                         s0 = s["instrument/fscan_parameters/slow_npoints"][()]
@@ -496,40 +549,69 @@ class DataSet:
                         else:
                             rotations += [ scan, ]
                     elif title.split()[0] == "f2scan":
-                        # good luck ? Assuming rotation was the inner loop here:
-                        step = s["instrument/fscan_parameters/step_size"][()]
-                        s1 = int(np.round(360 / step))
-                        s0 = self.frames_per_scan[i] // s1
-                        # logging.warning("Dataset might need to be reshaped")
-                        if s0 > 1:
-                            file_nums = np.arange( s0 * s1 ).reshape((s0, s1))
-                            if (s1 * s0) != self.frames_per_scan[i]:
-                                logging.warning( 'scan %s problem in guessing f2scan shape s1 = %d s0 = %s nframes = %d'%(
-                                    scan, s1, s0, self.frames_per_scan[i] ) )
-                            rotations += [
-                                "%s::[%d:%d]" % (scan, row[0], row[-1] + 1)
-                                for row in file_nums
-                                ]
+                        # a continuous rotation split into turns: the merged
+                        # omega must be averaged on the circle.
+                        self.omega_wraps = True
+                        # Turn sizes come from the omega column
+                        # (get_rotations_images) and the effective step is the
+                        # measured mean, so the row size follows the geometry
+                        # rather than the setpoint. Each row is R frames, where
+                        # R is the shortest interior turn: an interior row can
+                        # never be short, so only the first/last (possibly
+                        # partial) turn is dropped, and an over-long turn
+                        # sheds its edge frame(s) to reach R.
+                        om = np.asarray(self.omega[i], float)
+                        dty_i = np.asarray(self.dty[i], float)
+                        counts = get_rotations_images(om)
+                        if len(counts) >= 3:
+                            # guard: min[1:-1] needs the first/last row to be
+                            # identifiable, so require at least 3 turns.
+                            R = int(min(counts[1:-1]))
                         else:
-                            rotations += [ scan, ]
+                            R = int(min(counts)) if len(counts) else 1
+                        f2scan_s1 = R
+                        # dty drifts ~one ystep per turn (a diagonal across the
+                        # sinogram). Record the sign; guessbins straightens it,
+                        # keeping the read-in dty in dty_raw.
+                        dty_step = (
+                            float(np.mean(np.diff(dty_i))) if len(dty_i) > 1 else 0.0
+                        )
+                        self.f2scan_dy_domega = int(np.sign(dty_step))
+                        start = 0
+                        for count in counts:
+                            if count >= R:
+                                rotations.append(
+                                    "%s::[%d:%d]" % (scan, start, start + R))
+                                f2_omega_rows.append(om[start:start + R])
+                                f2_dty_rows.append(dty_i[start:start + R])
+                            else:
+                                logging.info(
+                                    "f2scan: dropping %d-frame turn at frame %d "
+                                    "(shorter than %d)" % (count, start, R))
+                            start += count
                     else:
                         s0 = 1
                         s1 = npts
                         rotations.append( scan )
             self.scans = rotations
-        if len(self.scans) >= 1:
+        if f2scan_s1 is not None:
+            # a single f2scan master scan, trimmed to a regular grid
+            self.shape = (len(f2_omega_rows), f2scan_s1)
+            self.omega = np.array(f2_omega_rows)
+            self.dty = np.array(f2_dty_rows)
+            self.dty_raw = self.dty.copy()
+        elif len(self.scans) >= 1:
             s0 = len(self.scans)
             s1 = npts // s0
-        else:
-            # no scans
-            s0 = 0
-            s1 = 0
-        self.shape = s0, s1
-        if np.prod(self.shape) != npts:
+            self.shape = s0, s1
+            if np.prod(self.shape) != npts:
                 print("Warning: irregular scan - might be bugs in here")
                 print(npts, len(self.scans))
-        self.omega = np.array(self.omega).reshape(self.shape)
-        self.dty = np.array(self.dty).reshape(self.shape)
+            self.omega = np.array(self.omega).reshape(self.shape)
+            self.dty = np.array(self.dty).reshape(self.shape)
+        else:
+            # no scans
+            self.shape = (0, 0)
         logging.info(
                 "sinogram shape = ( %d , %d ) imageshape = ( %d , %d)"
                 % (self.shape[0], self.shape[1], self.imageshape[0], self.imageshape[1])
@@ -549,20 +631,38 @@ class DataSet:
         if self.obincens is None:
             self.omin = self.omega.min()
             self.omax = self.omega.max()
-            if (self.omax - self.omin) > 360:
-                # multi-turn scan...
-                self.omin = 0.0
-                self.omax = 360.0
-                self.omega_for_bins = self.omega % 360
+            if self.omega_wraps:
+                # Multi-turn scan: every turn falls into one set of bins
+                # covering the circle.
+                # One bin per frame in a turn, because that is the shape the
+                # sinogram has to come out in. A whole number of steps then
+                # closes the circle: binning 0 and 360 is the same angle twice
+                # and the extra bin pushes a frame per turn into its neighbour.
+                nbins = nomega
+                self.ostep = 360.0 / nbins
                 # assume the first scan is representative
                 # if you have different steps in different scans ... that is bad
-                self.ostep = guess_omega_step( self.omega[0] )
-                #                                               include endpoint
-                self.obincens = np.arange(self.omin, self.omax + self.ostep*0.1, self.ostep)
+                measured = guess_omega_step(self.omega[0])
+                if abs(measured - self.ostep) > 0.01 * self.ostep:
+                    logging.warning(
+                        "omega step from the data is %f but %d frames per turn "
+                        "makes it %f. Is the scan shape %s right?"
+                        % (measured, nomega, self.ostep, (self.shape,)))
+                # Put the bins on the data. A frame is an exposure centre, so
+                # it is offset from the requested start by half a step, and
+                # bins anchored at zero then have their edges running through
+                # the middle of the frames.
+                phase = bin_phase(self.omega % 360, self.ostep)
+                self.obincens = phase + np.arange(nbins) * self.ostep
+                self.omin = self.obincens[0]
+                self.omax = self.obincens[-1]
+                # Fold onto the bins rather than onto 0-360, so that a frame
+                # just below the first edge comes back at the top instead of
+                # falling outside.
+                edge0 = phase - self.ostep / 2
+                self.omega_for_bins = (self.omega - edge0) % 360 + edge0
                 if self.obinedges is None:
-                    self.obinedges = np.arange(
-                       self.omin - self.ostep / 2, self.omax + self.ostep / 1.9, self.ostep
-                    )
+                    self.obinedges = edge0 + np.arange(nbins + 1) * self.ostep
             else:
                 self.omega_for_bins = self.omega
                 self.ostep = (self.omax - self.omin) / (nomega - 1)
@@ -571,26 +671,37 @@ class DataSet:
             self.omin = self.obincens[0]
             self.omax = self.obincens[-1]
             self.ostep = np.mean(self.obincens[1:] - self.obincens[:-1])
-            if (self.omax - self.omin)>=360:
-                self.omega_for_bins = self.omega % 360
+            if self.omega_wraps:
+                # Fold onto the same bins built by guessbins, whose first edge
+                # is the fold point (see bin_phase), not a hardcoded 0.
+                edge0 = self.omin - self.ostep / 2
+                self.omega_for_bins = (self.omega - edge0) % 360 + edge0
             else:
                 self.omega_for_bins = self.omega
         if self.obinedges is None: # catches last 3 else here.
             self.obinedges = np.linspace(
                self.omin - self.ostep / 2, self.omax + self.ostep / 2, nomega + 1
             )
-        # values 0, 1, 2
-        # shape = 3
-        # step = 1
         if self.ybincens is not None:
             self.ymin = self.ybincens[0]
             self.ymax = self.ybincens[-1]
         else:
-            self.ymin = self.dty.min()
-            self.ymax = self.dty.max()
+            # dty range from the first/last row means (robust to the f2scan
+            # diagonal); ystep is the positive per-turn magnitude.
+            yfirst = float(self.dty[0].mean())
+            ylast = float(self.dty[-1].mean())
+            self.ymin = min(yfirst, ylast)
+            self.ymax = max(yfirst, ylast)
             self.ybincens = np.linspace(self.ymin, self.ymax, ny)
         if ny > 1:
             self.ystep = (self.ymax - self.ymin) / (ny - 1)
+            # straighten the f2scan diagonal from the raw dty. Recomputed from
+            # dty_raw each time, so a reloaded dataset is never double-corrected.
+            if self.f2scan_dy_domega and self.dty_raw is not None:
+                self.dty = self.dty_raw + np.linspace(
+                    self.f2scan_dy_domega * self.ystep / 2,
+                    -self.f2scan_dy_domega * self.ystep / 2,
+                    nomega)[np.newaxis, :]
         else:
             self.ystep = 1
         if self.ybinedges is None:
@@ -598,6 +709,12 @@ class DataSet:
                 self.ymin - self.ystep / 2, self.ymax + self.ystep / 2, ny + 1
             )
 
+    def guess_y0(self):
+        """Guess y0 from y bins. We assume the scan is symmetric across y0.
+        Should be good for an initial guess."""
+        y0 = (self.ymax + self.ymin)/2
+        self.y0 = y0
+    
     def correct_bins_for_half_scan(self, y0 = 0.0):
         """
         Pad self.ybincens / self.ybinedges around the bin nearest to y0
@@ -632,6 +749,11 @@ class DataSet:
         self.ybincens       = new_cens
         self.ybinedges      = new_edges
         self.ybin_real_mask = real_mask
+        # ymin / ymax are otherwise only set in guessbins, and the padding above can
+        # move ybincens[0]. Anything reading ds.ymin (recon_bins, guess_y0, dty_to_dtyi)
+        # would then be out by the width of the low-side padding.
+        self.ymin           = float(new_cens[0])
+        self.ymax           = float(new_cens[-1])
         n_pad = int((~real_mask).sum())
         print(
             "[correct_bins_for_half_scan]  y0 = {:.4f}, central bin value = {:.4f}, central bin id: {}, "
@@ -798,8 +920,14 @@ class DataSet:
         if dty is None:
             dty = self.dty
             
-        if (self.omega.max() - self.omega.min()) > 360:
-            om_mod = omega % 360
+        if self.omega_wraps:
+            # Fold onto the same bins guessbins built, not onto 0-360: the
+            # bins do not start at 0 (see bin_phase), and omega here is
+            # normally already self.omega_for_bins, so this must agree with
+            # how that was folded or the histogram range and the data part
+            # company. Idempotent when it already has been.
+            edge0 = self.obinedges[0]
+            om_mod = (omega - edge0) % 360 + edge0
         else:
             om_mod = omega
         
@@ -844,43 +972,75 @@ class DataSet:
                 self._pk2d = self.peaks_table.pk2d(self.omega_for_bins, self.dty)
         return self._pk2d
 
+    def release_peaks_cache(self):
+        """Drop cached peaks table and 2D/4D peak dictionaries to free memory."""
+        self._peaks_table = None
+        self._pk2d = None
+        self._pk4d = None
+
     @property
     def pk4d(self):
         if self._pk4d is None:
+            # obinedges[0] is where omega_for_bins was folded to (see
+            # guessbins/bin_phase, usually not 0): the merged omega must come
+            # back in that same frame, or it lands a full turn from its own
+            # frames right at the seam. See pk2dmerge.
+            omega0 = self.obinedges[0] if self.omega_wraps else 0.0
             if self.monitor is not None:
                 # we normalise
                 scale_factor = self.monitor_ref/self.monitor
-                self._pk4d = self.peaks_table.pk2dmerge(self.omega_for_bins, self.dty, scale_factor=scale_factor)
+                self._pk4d = self.peaks_table.pk2dmerge(
+                    self.omega_for_bins, self.dty, scale_factor=scale_factor,
+                    omega_wraps=bool(self.omega_wraps), omega0=omega0)
             else:
                 # don't normalise
-                self._pk4d = self.peaks_table.pk2dmerge(self.omega_for_bins, self.dty)
+                self._pk4d = self.peaks_table.pk2dmerge(
+                    self.omega_for_bins, self.dty,
+                    omega_wraps=bool(self.omega_wraps), omega0=omega0)
         return self._pk4d
 
-    def get_colfile_from_peaks_dict(self, peaks_dict=None):
+    def get_spatial_corrector(self):
+        """Return a spatial corrector callable built from whichever distortion
+        source is set on self, in priority order: detectorh5, then e2dx/e2dy
+        files, then splinefile. Returns None if none is configured.
+    
+        The returned callable takes a columnfile and adds the
+        'sc'/'fc' corrected coordinate columns:
+            corrector = self.get_spatial_corrector()
+            if corrector is not None:
+                cf = corrector(cf)
+        """
+        return get_corrector(
+            spline_file=getattr(self, "splinefile", None),
+            dxfile=getattr(self, "e2dxfile", None),
+            dyfile=getattr(self, "e2dyfile", None),
+            h5file=getattr(self, "detectorh5", None),
+            detector=getattr(self, "detector", "eiger"),
+        )
+    
+    def get_colfile_from_peaks_dict(self, peaks_dict=None, corrector=None):
         """Converts a dictionary of peaks (peaks_dict) into an ImageD11 columnfile
         adds on the geometric computations (tth, eta, gvector, etc)
         Uses self.pk2d if no peaks_dict provided"""
         # TODO add optional peaks mask
-
         if peaks_dict is None:
             peaks_dict = self.pk2d
-
         cf = colfile_from_dict(peaks_dict)
 
-        # Define spatial correction
-        if hasattr(self, "detectorh5") and (self.detectorh5 is not None):
-            cf = correct_cf_with_h5files(cf, self.detectorh5, self.detector)
-        elif hasattr(self, "e2dxfile") and (self.e2dxfile is not None):
-            cf = correct_cf_with_dxdyfiles(cf, self.e2dxfile, self.e2dyfile)
-        elif hasattr(self, "splinefile") and (self.splinefile is not None):
-            cf = correct_cf_with_spline(cf, self.splinefile)
+        # if no corrector is supplied, try to get one
+        if corrector is None:
+            corrector = self.get_spatial_corrector()
+        if corrector is not None:
+            cf = corrector(cf)
         else:
             print('No spatial correction files supplied. Will return uncorrected file.')
-        # Generate columnfile from peaks table
+    
         return cf
 
     def update_colfile_pars(self, cf, phase_name=None):
         """Load parameters and update geometry for colfile"""
+        if (not hasattr(self, 'parfile')) or (self.parfile is None):
+            raise AttributeError("You must supply a parameter file first with ds.parfile = '/path/to/pars.json'")
         cf.parameters.loadparameters(self.parfile, phase_name=phase_name)
         cf.updateGeometry()
 

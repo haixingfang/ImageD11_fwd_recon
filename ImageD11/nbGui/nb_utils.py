@@ -433,7 +433,7 @@ date
     return bash_script_path, recons_path
 
 
-def prepare_astra_bash(ds, grainsfile, id11_code_path, group_name="grains", memory=150):
+def prepare_astra_bash(ds, grainsfile, id11_code_path, group_name="grains", memory=150, method='EM_CUDA'):
     slurm_astra_path = os.path.join(ds.analysispath, "slurm_astra")
 
     if not os.path.exists(slurm_astra_path):
@@ -468,8 +468,8 @@ def prepare_astra_bash(ds, grainsfile, id11_code_path, group_name="grains", memo
 #SBATCH --mem={memory}G
 date
 module load cuda
-echo PYTHONPATH={id11_code_path} python3 {python_script_path} {grainsfile} {dsfile} {group_name} > {log_path} 2>&1
-PYTHONPATH={id11_code_path} python3 {python_script_path} {grainsfile} {dsfile} {group_name} > {log_path} 2>&1
+echo PYTHONPATH={id11_code_path} python3 {python_script_path} {grainsfile} {dsfile} {group_name} {method} > {log_path} 2>&1
+PYTHONPATH={id11_code_path} python3 {python_script_path} {grainsfile} {dsfile} {group_name} {method} > {log_path} 2>&1
 date
     """.format(
         outfile_path=outfile_path,
@@ -480,6 +480,7 @@ date
         dsfile=clean_esrf_path(os.path.abspath(ds.dsfile)),
         group_name=group_name,
         memory=memory,
+        method=method,
         log_path=log_path,
     )
 
@@ -801,25 +802,24 @@ def plot_grain_sinograms(grains, cf, n_grains_to_plot=None):
     plt.show()
 
 
-def get_rgbs_for_grains(grains):
-    # get the U matrices for each grain
-    Us = np.array([g.U for g in grains])
+def get_rgbs_for_grains(grains, key="tsl", backend="rgb_colors"):
+    """Sets grain.rgb_x, rgb_y, rgb_z: IPF colours of each grain's ubi (key "tsl" or "hsv")
+    backend "orix": orix TSL colours of each grain's U"""
+    ubis = np.array([g.ubi for g in grains])
 
     # get the reference unit cell of one of the grains (should be the same for all)
     ref_ucell = grains[0].ref_unitcell
 
-    # get a meta orientation for all the grains
-    meta_ori = ref_ucell.get_orix_orien_fast(Us)
-
-    rgb_x_all = ref_ucell.get_ipf_colour_from_orix_orien(
-        meta_ori, axis=np.array([1.0, 0, 0])
-    )
-    rgb_y_all = ref_ucell.get_ipf_colour_from_orix_orien(
-        meta_ori, axis=np.array([0.0, 1, 0])
-    )
-    rgb_z_all = ref_ucell.get_ipf_colour_from_orix_orien(
-        meta_ori, axis=np.array([0.0, 0, 1])
-    )
+    if backend == "orix":
+        # get a meta orientation for all the grains
+        meta_ori = ref_ucell.get_orix_orien_fast(np.array([g.U for g in grains]))
+        rgb_x_all, rgb_y_all, rgb_z_all = [
+            ref_ucell.get_ipf_colour_from_orix_orien(meta_ori, axis=axis, key=key, backend=backend)
+            for axis in np.eye(3)]
+    else:
+        rgb_x_all = ref_ucell.get_ipf_colour_from_ubi(ubis, axis=np.array([1.0, 0, 0]), key=key)
+        rgb_y_all = ref_ucell.get_ipf_colour_from_ubi(ubis, axis=np.array([0.0, 1, 0]), key=key)
+        rgb_z_all = ref_ucell.get_ipf_colour_from_ubi(ubis, axis=np.array([0.0, 0, 1]), key=key)
 
     for grain, rgb_x, rgb_y, rgb_z in zip(grains, rgb_x_all, rgb_y_all, rgb_z_all):
         grain.rgb_x = rgb_x
@@ -827,21 +827,35 @@ def get_rgbs_for_grains(grains):
         grain.rgb_z = rgb_z
 
 
-def plot_inverse_pole_figure_from_meta_orien(
-    meta_orien, ref_ucell, axis=np.array([0.0, 0, 1]), **plot_kwargs
+def plot_inverse_pole_figure_from_ubis(
+    ubis, ref_ucell, axis=np.array([0.0, 0, 1]), key="tsl", **plot_kwargs
 ):
-    try:
-        from orix.vector.vector3d import Vector3d
-    except ImportError:
-        raise ImportError("Missing diffpy and/or orix, can't compute orix phase!")
+    """IPF of ubi matrices with the point group of ref_ucell, on the colour key:
+    ImageD11.rgb_colors.plot_ipf (plot_kwargs go there, then to scatter)"""
+    from ImageD11 import rgb_colors
 
-    ipf_direction = Vector3d(axis)
+    return rgb_colors.plot_ipf(ubis, ref_ucell.ipf_group, key=key, axis=axis, **plot_kwargs)
 
-    # get the RGB colours
-    rgb = ref_ucell.get_ipf_colour_from_orix_orien(meta_orien, axis=ipf_direction)
 
-    # scatter the meta orientation using the colours
-    meta_orien.scatter("ipf", c=rgb, direction=ipf_direction, **plot_kwargs)
+def plot_inverse_pole_figure_from_meta_orien(
+    meta_orien, ref_ucell, axis=np.array([0.0, 0, 1]), backend="rgb_colors", **plot_kwargs
+):
+    if backend == "orix":
+        try:
+            from orix.vector.vector3d import Vector3d
+        except ImportError:
+            raise ImportError("Missing diffpy and/or orix, can't compute orix phase!")
+
+        ipf_direction = Vector3d(axis)
+
+        # get the RGB colours
+        rgb = ref_ucell.get_ipf_colour_from_orix_orien(meta_orien, axis=ipf_direction, backend=backend)
+
+        # scatter the meta orientation using the colours
+        meta_orien.scatter("ipf", c=rgb, direction=ipf_direction, **plot_kwargs)
+        return
+    ubis = ref_ucell.get_ubi_from_orix_orien(meta_orien)
+    return plot_inverse_pole_figure_from_ubis(ubis, ref_ucell, axis, **plot_kwargs)
 
 
 def plot_all_ipfs_from_meta_orien(meta_orien, ref_ucell, **plot_kwargs):
@@ -856,17 +870,18 @@ def plot_all_ipfs_from_meta_orien(meta_orien, ref_ucell, **plot_kwargs):
     )
 
 
-def plot_inverse_pole_figure(grains, axis=np.array([0.0, 0, 1]), **plot_kwargs):
-    # get the UB matrices for each grain
-    Us = np.array([g.U for g in grains])
+def plot_inverse_pole_figure(grains, axis=np.array([0.0, 0, 1]), backend="rgb_colors", **plot_kwargs):
+    ubis = np.array([g.ubi for g in grains])
 
     # get the reference unit cell of one of the grains (should be the same for all)
     ref_ucell = grains[0].ref_unitcell
 
-    # get a meta orientation for all the grains
-    meta_orien = ref_ucell.get_orix_orien_fast(Us)
+    if backend == "orix":
+        # get a meta orientation for all the grains
+        meta_orien = ref_ucell.get_orix_orien_fast(np.array([g.U for g in grains]))
+        return plot_inverse_pole_figure_from_meta_orien(meta_orien, ref_ucell, axis, backend, **plot_kwargs)
 
-    plot_inverse_pole_figure_from_meta_orien(meta_orien, ref_ucell, axis, **plot_kwargs)
+    return plot_inverse_pole_figure_from_ubis(ubis, ref_ucell, axis, **plot_kwargs)
 
 
 def plot_direct_pole_figure(grains, uvw=np.array([1.0, 0.0, 0.0]), **plot_kwargs):
@@ -1231,6 +1246,64 @@ def plot_strain_errors(cf, grains, maskfile=None, wavelength=None):
     ax[4].set(xscale="log")  # intensity
     ax[5].set(aspect="equal")
     f.colorbar(scat, ax=ax[5])
+
+
+def plot_grain_recons(grainsinos, method="iradon"):
+    """
+    Interactive slider viewer for grain reconstructions + sinograms.
+
+    Parameters
+    ----------
+    grainsinos : list
+        List of GrainSinogram-like objects, each with .recons[method],
+        .sinoangles, and .ssino attributes.
+    method : str
+        Key into grainsinos[i].recons, e.g. "iradon" or "astra".
+
+    Note: for best interactive behaviour in Jupyter, run
+    `%matplotlib widget` (requires ipympl) once in a cell before calling
+    this function. Falls back gracefully if using webagg/inline instead.
+    """
+    import ipywidgets as widgets
+    ds = grainsinos[0].ds
+    
+    def update_frame(i):
+        rec.set_array(grainsinos[i].recons[method])
+        a[1].cla()
+        a[1].pcolormesh(grainsinos[i].sinoangles, ds.ybincens, grainsinos[i].ssino)
+        a[1].set(
+            xlabel=r'Projection angle ($\degree$)',
+            ylabel='dty',
+            title='Grain sinogram'
+        )
+        fig.suptitle("Grain " + str(i))
+        if fig.canvas.manager is not None:
+            fig.canvas.draw_idle()
+
+    frame_slider = widgets.IntSlider(
+        value=0,
+        min=0,
+        max=len(grainsinos) - 1,
+        step=1,
+        description='Grain:'
+    )
+
+    fig, a = plt.subplots(1, 2, figsize=(10, 5), constrained_layout=True)
+    rec = a[0].imshow(grainsinos[0].recons[method], vmin=0, origin="lower")
+    a[1].pcolormesh(grainsinos[0].sinoangles, ds.ybincens, grainsinos[0].ssino)
+    a[0].set(
+        xlabel="<-- Sample Y",
+        ylabel="Sample X",
+        title="{} Reconstruction".format(method)
+    )
+    a[1].set(
+        xlabel=r'Projection angle ($\degree$)',
+        ylabel='dty',
+        title='Grain sinogram'
+    )
+
+    widgets.interact(update_frame, i=frame_slider)
+    plt.show()
 
 
 ### (hopefully) no longer used
