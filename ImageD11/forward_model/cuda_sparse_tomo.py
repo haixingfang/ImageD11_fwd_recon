@@ -504,8 +504,11 @@ def recon_grains(cf_fwd, sparse_cuda_dict, ds, y0, tol_dty, tol_omega, tol_pixel
         raise ValueError('Supply a valid reconstruction method and finite y0.')
     if 'shift' in kwargs:
         raise ValueError('Set y0 to register the reconstruction. Do not supply shift separately.')
-    centre = _recon_centre(len(bins), method)
-    kwargs['shift'] = centre - (y0 - bins[0])/step
+    # The padded ASTRA geometry in sinogram._astra_geoms places the detector
+    # origin at n//2, including for even scans. Keep older callers' convention.
+    if not kwargs.pop('use_dataset_shift', False):
+        centre = _recon_centre(len(bins), method)
+        kwargs['shift'] = centre - (y0 - bins[0])/step
     fwd = _forward_columns(cf_fwd)
     matches, layout, dty = _prepare_matches(fwd, sparse_cuda_dict, tol_dty, tol_omega,
                                             tol_pixel, sparse_dty_unit, batch_size)

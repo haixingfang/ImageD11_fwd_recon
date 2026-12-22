@@ -2727,7 +2727,12 @@ def convert_DS2tensor_map(DS, ref_ucell, phase_id=0, voxel_size = 1.0, merge_fla
     assert "U" in DS.keys(), "DS key must contain U"
     assert "B" in DS.keys(), "DS key must contain B"
     
-    # merge voxels to identify grain labels
+    DS = _merge_grain_labels(DS, ref_ucell, merge_flag, min_vol, min_misori)
+    return _make_tensor_map(DS, ref_ucell, phase_id, voxel_size, plot_flag)
+
+
+def _merge_grain_labels(DS, ref_ucell, merge_flag, min_vol, min_misori, strict=False):
+    """Require successful merging before using labels to assign sparse pixels."""
     merged_done = False
     if merge_flag:
         # need to get Rodrigues vector first
@@ -2748,16 +2753,24 @@ def convert_DS2tensor_map(DS, ref_ucell, phase_id=0, voxel_size = 1.0, merge_fla
             DS = grainmaps.DS_clean_small_grains(DS, min_vol = min_vol, FirstGrainID = 0, dis_tol = np.sqrt(3), min_misori = min_misori, crystal_system = crystal_system, connectivity = 2, verbose = 0)
             DS = grainmaps.DS_merge_and_identify_grains(DS, FirstGrainID = 0, min_misori = min_misori, crystal_system=crystal_system)
         except KeyError as e:
+            if strict:
+                raise
             print("Key error: {}".format(e))
         except Exception as e:
+            if strict:
+                raise
             print("An unexpected error occurred: {}".format(e))
     if not merged_done:
         # effective labels offset back to 0
         DS['labels'] = DS['labels'] - DS['labels'][DS['labels']>-1].min()
         DS['labels'][DS['labels']<0] = -1
     
-    # create other key values
-    DS['phase_ids'] = np.full(DS['mask'].shape, -1, dtype="int32")
+    return DS
+
+
+def _make_tensor_map(DS, ref_ucell, phase_id, voxel_size, plot_flag):
+    """Build the TensorMap from final labels without renumbering surviving IDs."""
+    DS['phase_ids'] = np.full(DS['labels'].shape, -1, dtype="int32")
     DS['phase_ids'][DS['labels'] > -1] = phase_id
     DS['UB'] = np.einsum('...ij,...jk->...ik', DS['U'], DS['B'])
     DS['UBI'] = np.linalg.inv(DS['UB'])
@@ -2987,6 +3000,170 @@ def _score_regional_batches(DS, mask, seed_yx, nr_sparse, orientation_batches, s
                                                    score, regional_tile_size, minComp, verbose)
 
 
+def _clear_tomo_voxels(DS, removed):
+    """Reset rejected voxels to the empty ds_fwd_voxel state on a copy."""
+    out = dict(DS)
+    zero = ('ipf_x', 'ipf_y', 'ipf_z')
+    ids = ('labels', 'phase_ids')
+    fields = ('U', 'B', 'UB', 'UBI', 'Rod', 'euler', 'unitcell', 'mt', 'completeness',
+              'intensity', 'nuniq', 'npks', 'eps_sample', 'eps_crystal', 'eps_devia',
+              'eps_hydro', 'sig_sample', 'sig_crystal', 'sig_mises')
+    for key in ids + zero + fields:
+        if key not in DS:
+            continue
+        value = np.asarray(DS[key])
+        if value.shape[:3] != removed.shape:
+            raise ValueError('DS field {} does not match labels.'.format(key))
+        if key in ids:
+            if value.dtype.kind in 'bu':
+                raise ValueError('{} must be able to represent -1.'.format(key))
+            fill = -1
+        elif key in zero or value.dtype.kind in 'biu':
+            fill = 0
+        else:
+            fill = np.nan
+        out[key] = value.copy()
+        out[key][removed] = fill
+    out['mask'] = np.copy(DS['mask'])
+    return out
+
+
+def refine_grainmap_shape(dset_file, phase_str, DS, sparse_cuda_dict, y0, occupancy_threshold,
+                          niter=30, method='astra', astra_method=None, ncycles=1, **options):
+    """Trim merged grains using the measured intensity of their own reflections.
+    Args:
+        dset_file, phase_str: Scan dataset and phase used for forward projection.
+        DS: Merged single-slice map with mask, labels, U, B and voxel_size in um.
+        sparse_cuda_dict: Measured sparse pixels with frame offsets and motor readings.
+        y0: Rotation axis in scan units (um unless sparse_dty_unit='mm').
+        occupancy_threshold: Minimum relative contrast to keep, in (0, 1].
+        niter: Iterations per grain on fixed jointly matched sinograms.
+        method: 'astra' (GPU by default) or explicit 'mlem' for CPU backprojection.
+        astra_method: Iterative ASTRA algorithm, default EM_CUDA.
+        ncycles: Maximum projection, matching and shape updates. Stop if unchanged.
+            Each cycle runs niter iterations per grain. Rejected voxels stay empty.
+        options: Other reconstruct_grainmap settings, e.g. tol_pixel, tol_dty (um),
+            tol_omega (deg), assignment, projection_batch or precomputed fwd_peaks.
+    Returns:
+        out: DS copy with unsupported voxels cleared. tomo_occupancy records the
+            original grain's relative contrast. NaN means no decision was possible.
+    """
+    from ImageD11.forward_model import cuda_tomo_refinement
+    if isinstance(niter, (bool, np.bool_)) or not isinstance(niter, (int, np.integer)) or niter < 1:
+        raise ValueError('niter must be a positive integer.')
+    if method == 'astra':
+        if astra_method is None:
+            astra_method = 'EM_CUDA'
+        if astra_method.upper() not in ('EM_CUDA', 'SIRT_CUDA', 'CUDA', 'SART_CUDA', 'CGLS_CUDA', 'SIRT'):
+            raise ValueError('Choose an iterative ASTRA method.')
+        options['astra_method'] = astra_method
+        options['use_dataset_shift'] = True
+    elif method != 'mlem' or astra_method is not None:
+        raise ValueError("Use method='astra' or method='mlem' without astra_method.")
+
+    labels = np.asarray(DS['labels'])
+    sample = cuda_tomo_refinement._slice_mask(DS['mask'], labels.shape)
+    if isinstance(ncycles, (bool, np.bool_)) or not isinstance(ncycles, (int, np.integer)) or ncycles < 1:
+        raise ValueError('ncycles must be a positive integer.')
+    if ncycles > 1 and options.get('fwd_peaks') is not None:
+        raise ValueError('Multiple cycles require fresh forward projections. Omit fwd_peaks.')
+
+    support = np.full(labels.shape, np.nan, dtype=np.float32)
+    removed = np.zeros(labels.shape, dtype=bool)
+    current = DS
+    for cycle in range(ncycles):
+        result = cuda_tomo_refinement.reconstruct_grainmap(
+            dset_file, phase_str, current, sparse_cuda_dict, y0, method=method, niter=niter,
+            occupancy_threshold=occupancy_threshold, **options)
+        # Only intensity assigned to the voxel's own grain can support its orientation.
+        support[~removed] = np.nan
+        for gid, grain in result['grains'].items():
+            if grain['status'] != 'ok':
+                logging.warning('Keeping grain %s unchanged (%s).', gid, grain['status'])
+                continue
+            y1, y2, x1, x2 = grain['bbox']
+            region = np.s_[0, y1:y2, x1:x2]
+            own = (current['labels'][region] == gid) & sample[region] & result['sample_mask'][region]
+            support[region][own] = grain['occupancy'][own]
+        del result
+        evaluated = np.isfinite(support) & ~removed
+        weak = evaluated & (support < occupancy_threshold)
+        logging.info('Tomography cycle %d: removed %d of %d evaluated voxels after %d iterations.',
+                     cycle + 1, np.count_nonzero(weak), np.count_nonzero(evaluated), niter)
+        if not weak.any():
+            break
+        removed |= weak
+        if cycle + 1 < ncycles:
+            # Projection reads U and B only at valid labels. Clear all fields once on exit.
+            current = dict(DS, labels=np.where(removed, -1, labels))
+            remaining = current['labels'][current['labels'] >= 0]
+            if options.get('grain_ids') is not None:
+                remaining = np.intersect1d(remaining, options['grain_ids'])
+                options['grain_ids'] = remaining
+            if not remaining.size:
+                break
+
+    out = _clear_tomo_voxels(DS, removed)
+    out['tomo_occupancy'] = support
+    return out
+
+
+def _prepare_indexing_sparse(sparse, tomo_options, is_um_by_default, verbose):
+    """Retain measured translations for tomography but release per-pixel metadata."""
+    keys = None
+    if tomo_options is not None and 'dty_positions' in sparse:
+        from ImageD11.forward_model import cuda_sparse_tomo
+        nrot, dtys, _, counts, starts, _ = cuda_sparse_tomo._sparse_layout(sparse)
+        scale = 1. if is_um_by_default else 1000.
+        # Filtered pixels repeat dty in mm. Raw frames already use scan units.
+        positions = cuda_sparse_tomo._frame_dty(sparse, nrot, dtys, starts, counts, scale)
+        sparse = dict(sparse)
+        sparse['dty_positions'] = positions
+        keys = ['ds', 'gxyz', 'eta_deg', 'rot_angles']
+    return cuda_sparse_pixel.sparse_cuda_dict_delete_keys(sparse, keys_to_delete=keys, verbose=verbose)
+
+
+def _merge_settings(merge_flag):
+    """Separate intermediate label merging from optional final shape refinement."""
+    if not isinstance(merge_flag, dict):
+        return merge_flag, None
+    if set(merge_flag) - set(('intermediate', 'tomo_options')):
+        raise ValueError('Expected intermediate and/or tomo_options in merge_flag.')
+    options = merge_flag.get('tomo_options')
+    if options is not None:
+        if not isinstance(options, dict) or 'occupancy_threshold' not in options:
+            raise ValueError('Set occupancy_threshold explicitly in tomo_options.')
+        if not 0 < options['occupancy_threshold'] <= 1:
+            raise ValueError('occupancy_threshold must be in (0, 1].')
+    return merge_flag.get('intermediate', False), options
+
+
+def _final_grainmap(DS, ucell, phase_id, voxel_size, min_misori, plot_flag, tomo_options,
+                    dset_file, phase_str, sparse_cuda_dict, y0, is_um_by_default, dsmax,
+                    SF_normalized, max_grid_dim, verbose):
+    """Merge once after the last indexing pass and build both outputs from the same map."""
+    if tomo_options is None:
+        try:
+            return convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size=voxel_size,
+                                         merge_flag=True, min_misori=min_misori, plot_flag=plot_flag)
+        except Exception as e:
+            print("Failed to merge labels for DS: {}, using unmerged labels instead !".format(e))
+            return convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size=voxel_size,
+                                         merge_flag=False, min_misori=min_misori, plot_flag=plot_flag)
+
+    options = dict(tomo_options)
+    projection = dict(dsmax=dsmax, SF_normalized=SF_normalized, max_grid_dim=max_grid_dim)
+    projection.update(options.pop('forward_options', {}) or {})
+    options.setdefault('verbose', verbose)
+    options.setdefault('sparse_dty_unit', 'um' if is_um_by_default else 'mm')
+    DS = _merge_grain_labels(DS, ucell, True, 5, min_misori, strict=True)
+    DS = refine_grainmap_shape(dset_file, phase_str, DS, sparse_cuda_dict, y0,
+                               forward_options=projection, **options)
+    # Keep both established HDF5 layouts. Standalone callers retain the score map.
+    DS.pop('tomo_occupancy', None)
+    return _make_tensor_map(DS, ucell, phase_id, voxel_size, plot_flag)
+
+
 def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None, y0 = 0, is_um_by_default = True,
               int_factor = 100.0, tol_pixel = 0.5, thres_comp_frac=0.2, SF_normalized=None, ds_tol = 0.005, thres_int = None, OR = None, dmins = None, minComp = 0.45,
               TrustComp = 0.95, chunk_size_for_recon = 512, intensity_drop_off = 0.99, Nr_to_select = 500, merge_flag = False, max_points_per_iter=200, min_misori = 3.0,
@@ -3030,7 +3207,9 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
         intensity_drop_off (float): intensity drop-off value to control the indexing together with the completeness,
                                     default is 0.99 meaning this parameter does little role in indexing because two small value would result in missing reconstructing grains
         Nr_to_select (int): number of the top orientation to be selected as candidates, 500 by default
-        merge_flag (bool): flag for merging voxels with similar orientation to update grain labels
+        merge_flag (bool or dict): Merge at intermediate passes if True. For final
+            shape refinement use dict(tomo_options=dict(niter=30, occupancy_threshold=0.5)).
+            Set intermediate=True in that dict to also merge at intermediate passes.
         max_points_per_iter (int): maximum number of seed points allowed for each iteration
         min_misori (float): minimum misorientation to identify different grains [deg]
         OR_nr (int): nr input for ori_local_sampling, 8 by default to give 730 orientations
@@ -3049,6 +3228,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
     Returns:
         DS (dict): reconstructed grain map, contain 'U', 'B', 'labels', 'completeness', 'intensity', 'nuniq', 'ipf_x', 'ipf_y', 'ipf_z', 'phase_ids', 'UB', 'UBI', 'unitcell'
     """
+    merge_flag, tomo_options = _merge_settings(merge_flag)
     regional_tile_size = regional_indexing._tile_size(regional_tile_size)
     ds = ImageD11.sinograms.dataset.load(dset_file)
     if verbose >= 2:
@@ -3120,8 +3300,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
         # sparse_cuda_dict = cuda_sparse_pixel.auto_load_sparse_cuda(ds, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, verbose=verbose)
         sparse_cuda_dict = cuda_sparse_pixel.auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=dsmin, dsmax=dsmax, ds_tol=ds_tol, y0=y0, is_um_by_default=is_um_by_default,
                                                                               thres_int=thres_int, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size, f2scan=f2scan, prefiltered=prefiltered, verbose=verbose)
-    # delete the keys that are not essential
-    sparse_cuda_dict = cuda_sparse_pixel.sparse_cuda_dict_delete_keys(sparse_cuda_dict, keys_to_delete=None, verbose=verbose)
+    sparse_cuda_dict = _prepare_indexing_sparse(sparse_cuda_dict, tomo_options, is_um_by_default, verbose)
     if verbose >= 2:
         size_bytes = io.deep_getsizeof(sparse_cuda_dict)
         logging.info("sparse_cuda_dict has a size of {} GB".format(size_bytes/(1024**3)))
@@ -3397,11 +3576,9 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
     
     # save the final output
     try:
-        try:
-            tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=True, min_misori=min_misori, plot_flag=plot_flag)
-        except Exception as e:
-            print("Failed to merge labels for DS: {}, using unmerged labels instead !".format(e))
-            tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=False, min_misori=min_misori, plot_flag=plot_flag)
+        tensor_map, DS = _final_grainmap(DS, ucell, phase_id, voxel_size, min_misori, plot_flag, tomo_options,
+                                          dset_file, phase_str, sparse_cuda_dict, y0, is_um_by_default,
+                                          dsmax, SF_normalized, max_grid_dim, verbose)
         
         h5name_tensor_map = os.path.join(ds.analysispath, ds.dsname + '_fwd_tmap_' + phase_str + '.h5')
         h5name_DS = os.path.join(ds.analysispath, ds.dsname + '_fwd_DS.h5')
@@ -3428,6 +3605,8 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
             hout.create_dataset('recon_para/phase_str', data=phase_str.encode('utf-8'))
         print("...now saved")
     except Exception as e:
+        if tomo_options is not None:
+            raise
         print("Failed to convert and save: {}".format(e))
     return DS
 
@@ -3937,7 +4116,9 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         intensity_drop_off (float): intensity drop-off value to control the indexing together with the completeness,
                                     default is 0.99 meaning this parameter does little role in indexing because two small value would result in missing reconstructing grains
         Nr_to_select (int): number of the top orientation to be selected as candidates, 500 by default
-        merge_flag (bool): flag for merging voxels with similar orientation to update grain labels
+        merge_flag (bool or dict): Merge at intermediate passes if True. For final
+            shape refinement use dict(tomo_options=dict(niter=30, occupancy_threshold=0.5)).
+            Set intermediate=True in that dict to also merge at intermediate passes.
         min_misori (float): minimum misorientation to identify different grains [deg]
         OR_nr (int): nr input for ori_local_sampling, 8 by default to give 730 orientations
         OR_gridsize (float): gridsize input for ori_local_sampling, 0.001 by default
@@ -3957,6 +4138,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
     Returns:
         DS (dict): reconstructed grain map, contain 'U', 'B', 'labels', 'completeness', 'intensity', 'nuniq', 'ipf_x', 'ipf_y', 'ipf_z', 'phase_ids', 'UB', 'UBI', 'unitcell'
     """
+    merge_flag, tomo_options = _merge_settings(merge_flag)
     tol_comps = np.asarray(tol_comps, dtype = 'float')
     tol_angles = np.asarray(tol_angles, dtype = 'float')
     
@@ -4033,8 +4215,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         sparse_cuda_dict = cuda_sparse_pixel.auto_load_and_filter_sparse_cuda(dset_file, phase_str, dsmin=dsmin, dsmax=dsmax, ds_tol=ds_tol, thres_int=thres_int, y0=y0,
                                                      is_um_by_default=is_um_by_default, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size,
                                                      f2scan=f2scan, prefiltered=prefiltered, verbose=verbose)
-    # delete the keys that are not essential
-    sparse_cuda_dict = cuda_sparse_pixel.sparse_cuda_dict_delete_keys(sparse_cuda_dict, keys_to_delete=None, verbose=verbose)
+    sparse_cuda_dict = _prepare_indexing_sparse(sparse_cuda_dict, tomo_options, is_um_by_default, verbose)
     if verbose >= 2:
         size_bytes = io.deep_getsizeof(sparse_cuda_dict)
         logging.info("sparse_cuda_dict has a size of {} GB".format(size_bytes/(1024**3)))
@@ -4280,11 +4461,9 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         
     # save the final output
     try:
-        try:
-            tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=True, min_misori=min_misori, plot_flag=plot_flag)
-        except Exception as e:
-            print("Failed to merge labels for DS: {}, using unmerged labels instead !".format(e))
-            tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=False, min_misori=min_misori, plot_flag=plot_flag)
+        tensor_map, DS = _final_grainmap(DS, ucell, phase_id, voxel_size, min_misori, plot_flag, tomo_options,
+                                          dset_file, phase_str, sparse_cuda_dict, y0, is_um_by_default,
+                                          dsmax, SF_normalized, max_grid_dim, verbose)
         h5name_tensor_map = os.path.join(ds.analysispath, ds.dsname + '_fwdG_tmap_' + phase_str + '.h5')
         h5name_DS = os.path.join(ds.analysispath, ds.dsname + '_fwdG_DS.h5')
         
@@ -4308,6 +4487,8 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
             hout.create_dataset('recon_para/dsmax', data = dsmax)
         print("...now saved")
     except Exception as e:
+        if tomo_options is not None:
+            raise
         print("Failed to convert and save: {}".format(e))
     return DS
 
@@ -4547,7 +4728,9 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         intensity_drop_off (float): intensity drop-off value to control the indexing together with the completeness,
                                     default is 0.99 meaning this parameter does little role in indexing because two small value would result in missing reconstructing grains
         Nr_to_select (int): number of the top orientation to be selected as candidates, 500 by default
-        merge_flag (bool): flag for merging voxels with similar orientation to update grain labels
+        merge_flag (bool or dict): Merge at intermediate passes if True. For final
+            shape refinement use dict(tomo_options=dict(niter=30, occupancy_threshold=0.5)).
+            Set intermediate=True in that dict to also merge at intermediate passes.
         min_misori (float): minimum misorientation to identify different grains [deg]
         OR_nr (int): nr input for ori_local_sampling, 8 by default to give 730 orientations
         OR_gridsize (float): gridsize input for ori_local_sampling, 0.001 by default
@@ -4567,6 +4750,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
     Returns:
         DS (dict): reconstructed grain map, contain 'U', 'B', 'labels', 'completeness', 'intensity', 'nuniq', 'ipf_x', 'ipf_y', 'ipf_z', 'phase_ids', 'UB', 'UBI', 'unitcell'
     """
+    merge_flag, tomo_options = _merge_settings(merge_flag)
     if int(max_points_per_iter) != max_points_per_iter or max_points_per_iter < 1:
         raise ValueError("max_points_per_iter must be a positive integer")
     max_points_per_iter = int(max_points_per_iter)
@@ -4653,8 +4837,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                                                      is_um_by_default=is_um_by_default, cuda_peakfile=cuda_peakfile, chunk_size=chunk_size,
                                                      f2scan=f2scan, prefiltered=prefiltered, verbose=verbose)
     
-    # delete the keys that are not essential
-    sparse_cuda_dict = cuda_sparse_pixel.sparse_cuda_dict_delete_keys(sparse_cuda_dict, keys_to_delete=None, verbose=verbose)
+    sparse_cuda_dict = _prepare_indexing_sparse(sparse_cuda_dict, tomo_options, is_um_by_default, verbose)
     if verbose >= 2:
         size_bytes = io.deep_getsizeof(sparse_cuda_dict)
         logging.info("sparse_cuda_dict has a size of {} GB".format(size_bytes/(1024**3)))
@@ -4896,11 +5079,9 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         
     # save the final output
     try:
-        try:
-            tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=True, min_misori=min_misori, plot_flag=plot_flag)
-        except Exception as e:
-            print("Failed to merge labels for DS: {}, using unmerged labels instead !".format(e))
-            tensor_map, DS = convert_DS2tensor_map(DS, ucell, phase_id=phase_id, voxel_size = voxel_size, merge_flag=False, min_misori=min_misori, plot_flag=plot_flag)
+        tensor_map, DS = _final_grainmap(DS, ucell, phase_id, voxel_size, min_misori, plot_flag, tomo_options,
+                                          dset_file, phase_str, sparse_cuda_dict, y0, is_um_by_default,
+                                          dsmax, SF_normalized, max_grid_dim, verbose)
         h5name_tensor_map = os.path.join(ds.analysispath, ds.dsname + '_fwdI_tmap_' + phase_str + '.h5')
         h5name_DS = os.path.join(ds.analysispath, ds.dsname + '_fwdI_DS.h5')
         
@@ -4926,6 +5107,8 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
             hout.create_dataset('recon_para/dsmax', data = dsmax)
         print("...now saved")
     except Exception as e:
+        if tomo_options is not None:
+            raise
         print("Failed to convert and save: {}".format(e))
     return DS
 
@@ -5120,6 +5303,11 @@ date""".format(
                                 hkl_tols = self.hkl_tols, fracs = self.fracs, rings_for_gen = self.rings_for_gen, rings_for_scoring = self.rings_for_scoring,
                                 dsmin = self.dsmin, dsmax = self.dsmax, y0 = self.y0, is_um_by_default = self.is_um_by_default, phase_id = self.phase_id,
                                 minComp = self.minComp, **self.args)
+
+
+# The notebook refers to the indexer route as I.
+fwd_recon_I = fwd_recon_indexer
+run_fwd_recon_I = run_fwd_recon_indexer
 
 
 if __name__ == "__main__":

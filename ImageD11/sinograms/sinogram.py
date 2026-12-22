@@ -563,47 +563,49 @@ def run_astra(
         else:
             proj_geom = astra.functions.geom_postalignment(proj_geom, shift)
     
-    proj_id = astra.create_projector("linear", proj_geom, vol_geom)
-    proj_data_id = astra.data2d.create("-sino", proj_geom, data=sino.T)
-    if astra_method == "EM_CUDA":
-        # initialise with ones
-        rec_id = astra.data2d.create("-vol", vol_geom, 1.0)
-    else:
-        rec_id = astra.data2d.create("-vol", vol_geom, 0.0)
+    proj_id = proj_data_id = rec_id = mask_id = alg_id = None
+    try:
+        if "CUDA" not in astra_method:
+            proj_id = astra.create_projector("linear", proj_geom, vol_geom)
+        proj_data_id = astra.data2d.create("-sino", proj_geom, data=sino.T)
+        if astra_method == "EM_CUDA":
+            # initialise with ones
+            rec_id = astra.data2d.create("-vol", vol_geom, 1.0)
+        else:
+            rec_id = astra.data2d.create("-vol", vol_geom, 0.0)
 
-    cfg = astra.creators.astra_dict(astra_method)
+        cfg = astra.creators.astra_dict(astra_method)
 
-    if "CUDA" not in astra_method:
-        cfg["ProjectorId"] = proj_id
-    cfg["ProjectionDataId"] = proj_data_id
-    cfg["ReconstructionDataId"] = rec_id
-    cfg["option"] = {}
-    if astra_method not in ["EM_CUDA", "FBP"]:
-        # These used to be hard-coded to [0, 1], which silently saturated the
-        # reconstruction whenever the sinogram was not normalised to a peak of 1
-        # (build_sinogram(normalise=False), correct_ring_current). Non-negativity
-        # is kept by default; the upper clamp is now opt-in.
-        if min_constraint is not None:
-            cfg["option"]["MinConstraint"] = min_constraint
-        if max_constraint is not None:
-            cfg["option"]["MaxConstraint"] = max_constraint
+        if "CUDA" not in astra_method:
+            cfg["ProjectorId"] = proj_id
+        cfg["ProjectionDataId"] = proj_data_id
+        cfg["ReconstructionDataId"] = rec_id
+        cfg["option"] = {}
+        if astra_method not in ["EM_CUDA", "FBP"]:
+            # These used to be hard-coded to [0, 1], which silently saturated the
+            # reconstruction whenever the sinogram was not normalised to a peak of 1
+            # (build_sinogram(normalise=False), correct_ring_current). Non-negativity
+            # is kept by default; the upper clamp is now opt-in.
+            if min_constraint is not None:
+                cfg["option"]["MinConstraint"] = min_constraint
+            if max_constraint is not None:
+                cfg["option"]["MaxConstraint"] = max_constraint
 
-    if mask is not None:
-        mask_id = astra.data2d.create("-vol", vol_geom, mask)
-        cfg["option"]["ReconstructionMaskId"] = mask_id
+        if mask is not None:
+            mask_id = astra.data2d.create("-vol", vol_geom, mask)
+            cfg["option"]["ReconstructionMaskId"] = mask_id
 
-    alg_id = astra.algorithm.create(cfg)
-    astra.algorithm.run(alg_id, iterations=niter)
-    recon = astra.data2d.get(rec_id)
-
-    # Clean up.
-    astra.algorithm.delete(alg_id)
-    astra.data2d.delete(rec_id)
-    astra.projector.delete(proj_id)
-    astra.data2d.delete(proj_data_id)
-
-    if mask is not None:
-        astra.data2d.delete(mask_id)
+        alg_id = astra.algorithm.create(cfg)
+        astra.algorithm.run(alg_id, iterations=niter)
+        recon = astra.data2d.get(rec_id)
+    finally:
+        if alg_id is not None:
+            astra.algorithm.delete(alg_id)
+        for data_id in (mask_id, rec_id, proj_data_id):
+            if data_id is not None:
+                astra.data2d.delete(data_id)
+        if proj_id is not None:
+            astra.projector.delete(proj_id)
 
     if manual_mask is not None:
         # manually mask
