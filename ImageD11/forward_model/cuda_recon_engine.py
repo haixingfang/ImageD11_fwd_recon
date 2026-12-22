@@ -1146,6 +1146,15 @@ def _persistent_workflow(legacy, session):
             return [(0, len(sparse_data['dtys']))]
         return plan_dty(sparse_data, nr_rot, nr_hkl)
 
+    def refine_shape(*args, **kwargs):
+        """Release scoring buffers before projecting grains and running ASTRA."""
+        if session.error is not None:
+            raise RuntimeError("Persistent GPU scoring failed: {}".format(session.error))
+        if session.gpu is not None:
+            session.gpu.close()
+        return legacy.refine_grainmap_shape(*args, **kwargs)
+
+    recon.refine_grainmap_shape = refine_shape
     comp._scoring_dty_ranges = scoring_dty_ranges
     comp._chunk_calculator = legacy.cuda_forward_comp._chunk_calculator
     comp.ForwardComp = session.calculator
@@ -1331,7 +1340,9 @@ class run_fwd_recon(object):
             conda_env (str): Required environment for local and cluster execution.
             module_name (str): Conda command or absolute path on the cluster host.
             code_path (str, optional): Shared ImageD11 checkout root; defaults to this checkout.
-            **kwargs: Existing fwd_recon options and, for persistent mode,
+            **kwargs: Use merge_flag=dict(tomo_options=dict(occupancy_threshold=0.5,
+                niter=30)) to refine merged shapes with EM_CUDA after indexing.
+                Other fwd_recon options and, for persistent mode,
                 gpu_batch_size, gpu_memory_fraction, rotation_tolerance_frames,
                 and translation_tolerance_percent (default 3.5 percent of a step).
                 Large numeric arrays are stored in a job-specific HDF5 file.
