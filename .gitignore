@@ -132,3 +132,5 @@ test/end_to_end/output/
 test/*.out
 test/*.db
 test/*.flt
+ImageD11/nbGui/S3DXRD_HEPS/*.edf
+ImageD11/nbGui/S3DXRD_HEPS/*.h5
