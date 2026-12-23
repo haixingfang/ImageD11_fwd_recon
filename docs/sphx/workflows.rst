@@ -65,6 +65,19 @@ Utilities and diagnostics
 - :doc:`grain_strain_diagnostics <nbgui/S3DXRD/grain_strain_diagnostics>` -- Grain strain diagnostics
 - :doc:`select_for_index_unknown <nbgui/S3DXRD/select_for_index_unknown>` -- Select peaks to index unknown secondary phases
 
+Scanning 3DXRD at HEPS ID07
+===========================
+
+- :doc:`silicon_calib <nbgui/S3DXRD_HEPS/silicon_calib>` -- Calibrate the geometry with a silicon single crystal
+- :doc:`convert_and_split_large_h5file_fast <nbgui/S3DXRD_HEPS/convert_and_split_large_h5file_fast>` -- Split detector data into rotation scans and create the HDF5 master
+- :doc:`0_segment_and_label <nbgui/S3DXRD_HEPS/0_segment_and_label>` -- Import the dataset, segment frames and label peaks
+- :doc:`sino_check_heps <nbgui/S3DXRD_HEPS/sino_check_heps>` -- Inspect sinograms and reconstruct the sample shape
+- :doc:`fit_y0 <nbgui/S3DXRD_HEPS/fit_y0>` -- Fit the rotation axis offset
+- :doc:`tomo_1_index_heps <nbgui/S3DXRD_HEPS/tomo_1_index_heps>` -- Index grains
+- :doc:`tomo_2_map_heps <nbgui/S3DXRD_HEPS/tomo_2_map_heps>` -- Reconstruct the grain map
+- :doc:`tomo_3_refinement_heps <nbgui/S3DXRD_HEPS/tomo_3_refinement_heps>` -- Refine the tomographic map
+- :doc:`4_visualise_heps <nbgui/S3DXRD_HEPS/4_visualise_heps>` -- Visualise the refined map
+
 Box-beam 3DXRD (TDXRD)
 ======================
 
