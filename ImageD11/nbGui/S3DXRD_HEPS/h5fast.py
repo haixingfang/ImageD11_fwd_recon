@@ -53,7 +53,7 @@ CLI
 ---
     python h5fast.py SRC OUTDIR --frames-per-scan 1441 --processes 64
 """
-from __future__ import annotations
+from __future__ import print_function
 
 import argparse
 import hashlib
@@ -62,8 +62,8 @@ import os
 import sys
 import time
 
-import h5py
 import hdf5plugin
+import h5py
 import numpy as np
 
 UINT32_INVALID = np.iinfo(np.uint32).max
@@ -84,6 +84,11 @@ FILTER = dict(**hdf5plugin.Blosc(cname="zstd", clevel=1,
 BUILTIN_LZF = dict(compression="lzf", shuffle=True)
 
 DEFAULT_BATCH_MIB = 1024       # ~14 frames for this 69 MiB frame size
+
+
+def _progress(message):
+    print(message)
+    sys.stdout.flush()
 
 
 # --------------------------------------------------------------- helpers (same
@@ -350,8 +355,8 @@ def build_master(source_h5, output_dir, plane, frames_per_scan=1441,
 
     nproc = processes or min(os.cpu_count() or 1, nscans)
     if verbose:
-        print("[h5fast] {} scans, {} frames each, batch {} frames, {} process(es)"
-              .format(nscans, frames_per_scan, batch, nproc), flush=True)
+        _progress("[h5fast] {} scans, {} frames each, batch {} frames, {} process(es)"
+                  .format(nscans, frames_per_scan, batch, nproc))
 
     t0 = time.perf_counter()
     if nproc <= 1:
@@ -362,8 +367,8 @@ def build_master(source_h5, output_dir, plane, frames_per_scan=1441,
             r = _build_scan(job)
             results.append(r)
             if verbose:
-                print("  scan {}/{} {} ({:.1f}s)".format(
-                    r[0] + 1, nscans, r[4], r[2]), flush=True)
+                _progress("  scan {}/{} {} ({:.1f}s)".format(
+                    r[0] + 1, nscans, r[4], r[2]))
     else:
         import multiprocessing as mp
         # 'spawn' keeps the mask/selection out of fork-inherited state and
@@ -378,10 +383,10 @@ def build_master(source_h5, output_dir, plane, frames_per_scan=1441,
                 if verbose:
                     done = len(results)
                     el = time.perf_counter() - t0
-                    print("  [{}/{}] scan {} {} ({:.1f}s this, {:.0f}s elapsed, "
-                          "eta {:.0f}s)".format(
-                              done, nscans, r[0] + 1, r[4], r[2], el,
-                              el / done * (nscans - done)), flush=True)
+                    _progress("  [{}/{}] scan {} {} ({:.1f}s this, {:.0f}s elapsed, "
+                              "eta {:.0f}s)".format(
+                                  done, nscans, r[0] + 1, r[4], r[2], el,
+                                  el / done * (nscans - done)))
     elapsed = time.perf_counter() - t0
     failed = [r for r in results if len(r) < 5]
     if failed:
@@ -409,10 +414,10 @@ def build_master(source_h5, output_dir, plane, frames_per_scan=1441,
     if verbose:
         written = sum(1 for r in results if not r[3])
         nbytes = sum(os.path.getsize(r[1]) for r in results)
-        print("[h5fast] done in {:.1f} min ({} written, {} reused), "
-              "{} scans total {:.2f} TiB".format(
-                  elapsed / 60, written, len(results) - written, nscans,
-                  nbytes / 2 ** 40), flush=True)
+        _progress("[h5fast] done in {:.1f} min ({} written, {} reused), "
+                  "{} scans total {:.2f} TiB".format(
+                      elapsed / 60, written, len(results) - written, nscans,
+                      nbytes / 2 ** 40))
     return master_path
 
 
@@ -475,7 +480,7 @@ def verify_master(master_path, frames_per_scan=1441, n_random=3, seed=0):
                 ref = images[start:start + frames_per_scan, plane, :, :]
                 same = np.array_equal(stored, ref)
                 ok = ok and same
-                print("  {} pixels identical: {}".format(name, same), flush=True)
+                _progress("  {} pixels identical: {}".format(name, same))
     return ok
 
 
