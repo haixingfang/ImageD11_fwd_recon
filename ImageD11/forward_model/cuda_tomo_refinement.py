@@ -6,6 +6,7 @@ for the same measured pixels. No orientation, label or strain map is modified.
 from __future__ import division
 
 import logging
+from timeit import default_timer as timer
 import numpy as np
 
 from ImageD11.forward_model import cuda_sparse_tomo as tomo
@@ -154,10 +155,13 @@ def reconstruct_grainmap(dset_file, phase_str, DS, sparse_cuda_dict, y0, tol_dty
         tol_omega = abs(ds.ostep)
     scale = units[sparse_dty_unit]/units[voxel_size_unit]
     voxel_size = np.asarray(DS['voxel_size'], dtype=float)
+    timings = dict(projection=0., matching=0., sinograms=0., backprojection=0.)
     if fwd_peaks is None:
+        start = timer()
         options = dict(forward_options or {})
         options.setdefault('verbose', verbose)
         fwd_peaks = _project(dset_file, phase_str, DS, ids, y0*scale, voxel_size_unit, projection_batch, options)
+        timings['projection'] = timer() - start
     else:
         columns = tomo._forward_columns(fwd_peaks)
         keep = np.isin(columns['grainID'], ids)
@@ -167,7 +171,7 @@ def reconstruct_grainmap(dset_file, phase_str, DS, sparse_cuda_dict, y0, tol_dty
         del columns, keep
     images = tomo.recon_grains(fwd_peaks, sparse_cuda_dict, ds, y0, tol_dty, tol_omega,
                                tol_pixel, sparse_dty_unit=sparse_dty_unit, assignment=assignment,
-                               method=method, **recon_options)
+                               method=method, _timings=timings, **recon_options)
     del fwd_peaks
     counts = np.zeros(labels.shape, dtype=np.int32)
     owner = np.full(labels.shape, -1, dtype=np.int64)
@@ -198,6 +202,8 @@ def reconstruct_grainmap(dset_file, phase_str, DS, sparse_cuda_dict, y0, tol_dty
         grain.update(status='ok', nr_supported=size, touches_crop=bool(edge),
                      nr_outside_fov=int(np.count_nonzero(original & ~np.isfinite(image))),
                      recovery=common/grain['nr_voxels'], dice=2.*common/(size + grain['nr_voxels']))
+    logging.info('Tomography times (s): projection=%.3f matching=%.3f sinograms=%.3f backprojection=%.3f',
+                 timings['projection'], timings['matching'], timings['sinograms'], timings['backprojection'])
     owner[counts != 1] = -1
     evaluated = np.isfinite(maximum)
     if verbose:

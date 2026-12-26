@@ -16,6 +16,7 @@ The sinograms use measured intensities. Unmatched bins have no assigned signal.
 from __future__ import division
 
 import logging
+from timeit import default_timer as timer
 import numpy as np
 from numba import njit
 
@@ -499,6 +500,8 @@ def recon_grains(cf_fwd, sparse_cuda_dict, ds, y0, tol_dty, tol_omega, tol_pixel
         directions are reported separately. Inspect max_gap_deg for incomplete coverage.
     """
     from ImageD11.columnfile import colfile_from_dict
+    timings = kwargs.pop('_timings', None)
+    start = timer()
     bins, step = _translation_grid(ds)
     if method not in ('iradon', 'mlem', 'astra') or not np.isfinite(y0):
         raise ValueError('Supply a valid reconstruction method and finite y0.')
@@ -515,6 +518,8 @@ def recon_grains(cf_fwd, sparse_cuda_dict, ds, y0, tol_dty, tol_omega, tol_pixel
     rots = layout[2]
     records = _sum_matched_frames(fwd, sparse_cuda_dict, layout, matches, assignment)
     del matches, layout, fwd, cf_fwd
+    if timings is not None:
+        timings['matching'] = timer() - start
     for gid in sorted(records):
         rows = records.pop(gid)
         info = dict(nr_pixels=int(rows['hits'].sum()), nr_ambiguous=int(rows['ambiguous'].sum()),
@@ -524,15 +529,20 @@ def recon_grains(cf_fwd, sparse_cuda_dict, ds, y0, tol_dty, tol_omega, tol_pixel
             info['status'] = 'no_positive_signal'
             yield gid, None, info
             continue
+        start = timer()
         frame = rows['frame']
         cf = colfile_from_dict(dict(grainID=rows['grainID'], h=rows['h'], k=rows['k'], l=rows['l'],
                                     eta=rows['side'], omega=rots[frame], dty=dty[frame], sum_intensity=rows['total']))
         try:
             sino = _build_grain_sinograms(cf, ds, rows['hits'])[gid]
         except _UndefinedOmega:
+            if timings is not None:
+                timings['sinograms'] += timer() - start
             info['status'] = 'undefined_omega'
             yield gid, None, info
             continue
+        if timings is not None:
+            timings['sinograms'] += timer() - start
         angles = np.sort(sino['sinoangles'] % 180.)
         info['nr_reflections'] = len(angles)
         info['max_gap_deg'] = float(np.diff(np.r_[angles, angles[0] + 180.]).max())
@@ -540,7 +550,11 @@ def recon_grains(cf_fwd, sparse_cuda_dict, ds, y0, tol_dty, tol_omega, tol_pixel
             info['status'] = 'insufficient_angles'
             yield gid, None, info
             continue
+        start = timer()
         image = recon_grain(sino, y0, method=method, **kwargs)
+        info['backprojection_seconds'] = timer() - start
+        if timings is not None:
+            timings['backprojection'] += info['backprojection_seconds']
         info['status'] = 'reconstructed'
         yield gid, image, info
 

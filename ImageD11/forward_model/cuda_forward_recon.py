@@ -31,6 +31,7 @@ import os, sys, glob
 import argparse
 import logging
 import time
+from timeit import default_timer as timer
 
 import ImageD11.sinograms.dataset
 import ImageD11.parameters
@@ -1386,15 +1387,11 @@ def convert_pxy2sxy(pxy, pixelsize=(1,1), dim=(299,299), is_um_by_default=True):
             |
             |____________________>   X-axis
     The indices, i.e. pxy, should be swapped from the readings of the coordinates in the plot
-    # see also ImageD11.sinograms.geometry.recon_to_sample    
-    # si = ri - (recon_shape[0] // 2)
-    # sj = rj - (recon_shape[1] // 2)
-    # sx = si * ystep
-    # sy = -sj * ystep
+    Input rows are (y, x). The physical origin lies at the centre of the map,
+    halfway between the two middle voxels on any even-sized axis.
     Args:
-        pxy: N*2 numpy array
-        y0: dty center position, see ImageD11.sinograms.geometry.sino_shift_and_pad [um], decide not to use it in this function
-        pixelsize: [um]
+        pxy: N*2 numpy array, ordered (row, column).
+        pixelsize: (y, x) pitches in um, or mm if is_um_by_default is False.
         dim: dimensions of the grain map
         is_um_by_default: flag of pixel size unit in um
     Returns:
@@ -1402,9 +1399,9 @@ def convert_pxy2sxy(pxy, pixelsize=(1,1), dim=(299,299), is_um_by_default=True):
     """
     pxy = np.asarray(pxy, dtype='float')
     pxy = pxy.reshape(-1, 2)  # Reshape to Nx2
-    # should I consider using (pxy[:,1]-dim[1]//2)*pixelsize[1] ? There will be 0.5 pixel difference.
-    sx = (pxy[:,1]-dim[1]/2)*pixelsize[1]
-    sy = (pxy[:,0]-dim[0]/2)*pixelsize[0]
+    # Same voxel centres as get_voxel_list_from_DS and forward_voxel_kernel.
+    sx = (pxy[:, 1] - (dim[1] - 1)*0.5)*pixelsize[1]
+    sy = (pxy[:, 0] - (dim[0] - 1)*0.5)*pixelsize[0]
     sz = np.zeros_like(sx)
     sxyz = np.vstack([sx,sy,sz]).T
     if not is_um_by_default:
@@ -3138,6 +3135,32 @@ def _clear_tomo_voxels(DS, removed):
     return out
 
 
+def _log_tomo_grains(grains, before, after):
+    """Summarize final changes relative to the merged map, within each grain crop."""
+    for gid in sorted(grains):
+        grain = grains[gid]
+        if grain['status'] != 'ok':
+            logging.warning('Keeping grain %s unchanged (%s, pixels=%d, reflections=%d).',
+                            gid, grain['status'], grain.get('nr_pixels', 0), grain.get('nr_reflections', 0))
+            continue
+        y1, y2, x1, x2 = grain['bbox']
+        region = np.s_[0, y1:y2, x1:x2]
+        old, new = before[region], after[region]
+        own, final = old == gid, new == gid
+        occ = grain['occupancy']
+        valid = occ[own & np.isfinite(occ)]
+        logging.info('Tomography grain %s: voxels %d -> %d, removed=%d added=%d moved_in=%d moved_out=%d, '
+                     'pixels=%d ambiguous=%d reflections=%d max_gap_deg=%.2f sum_intensity=%.6g '
+                     'background=%.6g reference=%.6g median_occupancy=%.3f backprojection_s=%.3f',
+                     gid, np.count_nonzero(own), np.count_nonzero(final),
+                     np.count_nonzero(own & (new < 0)), np.count_nonzero(final & (old < 0)),
+                     np.count_nonzero(final & ~own & (old >= 0)), np.count_nonzero(own & ~final & (new >= 0)),
+                     grain.get('nr_pixels', 0), grain.get('nr_ambiguous', 0), grain.get('nr_reflections', 0),
+                     grain.get('max_gap_deg', np.nan), grain.get('sum_intensity', 0.),
+                     grain.get('background', np.nan), grain.get('reference', np.nan),
+                     np.median(valid) if valid.size else np.nan, grain.get('backprojection_seconds', 0.))
+
+
 def refine_grainmap_shape(dset_file, phase_str, DS, sparse_cuda_dict, y0, occupancy_threshold,
                           niter=30, method='astra', astra_method=None, ncycles=1, **options):
     """Refine merged grains using their jointly matched diffraction intensities.
@@ -3150,14 +3173,17 @@ def refine_grainmap_shape(dset_file, phase_str, DS, sparse_cuda_dict, y0, occupa
         niter: Iterations per grain on fixed jointly matched sinograms.
         method: 'astra' (GPU by default) or explicit 'mlem' for CPU backprojection.
         astra_method: Iterative ASTRA algorithm, default EM_CUDA.
-        ncycles: Maximum projection, matching and shape updates. Stop if unchanged.
-            Each cycle runs niter iterations per grain.
+        ncycles: Maximum boundary updates using one fixed reconstruction of the
+            original merged map. Trimming alone requires only one pass.
         options: grow=True also permits one layer of growth per cycle. Test the
             orientations of supported face neighbours at the target with CUDA
             and strain-free B0. Require minComp (standalone default 0.45) with
             validation_tol_pixel (default 0.5 px), f2scan and twin_recon as in
             indexing. A supported owner loses only on strictly better occupancy
             and completeness. Unknown and unselected owners are protected.
+            Set protect_comp in [0, 1] to require both weak occupancy and low
+            completeness for removal. Competitors must beat the protected
+            voxel's completeness. Omit it to use occupancy alone for trimming.
             Other reconstruct_grainmap settings include tol_pixel, tol_dty (um),
             tol_omega (deg), assignment, projection_batch or precomputed fwd_peaks.
     Returns:
@@ -3181,8 +3207,16 @@ def refine_grainmap_shape(dset_file, phase_str, DS, sparse_cuda_dict, y0, occupa
     sample = cuda_tomo_refinement._slice_mask(DS['mask'], labels.shape)
     if isinstance(ncycles, (bool, np.bool_)) or not isinstance(ncycles, (int, np.integer)) or ncycles < 1:
         raise ValueError('ncycles must be a positive integer.')
-    if ncycles > 1 and options.get('fwd_peaks') is not None:
-        raise ValueError('Multiple cycles require fresh forward projections. Omit fwd_peaks.')
+    if not np.isfinite(occupancy_threshold) or not 0 < occupancy_threshold <= 1:
+        raise ValueError('occupancy_threshold must be in (0, 1].')
+
+    protect_comp = options.pop('protect_comp', None)
+    if protect_comp is not None:
+        if not np.isfinite(protect_comp) or not 0 <= protect_comp <= 1:
+            raise ValueError('protect_comp must be in [0, 1].')
+        if np.shape(DS.get('completeness')) != labels.shape:
+            raise ValueError('protect_comp needs a completeness map matching labels.')
+        logging.info('Protecting voxels with completeness >= %g against trimming.', protect_comp)
 
     grow = options.pop('grow', False)
     if not isinstance(grow, (bool, np.bool_)):
@@ -3201,28 +3235,36 @@ def refine_grainmap_shape(dset_file, phase_str, DS, sparse_cuda_dict, y0, occupa
         hkls, hkls_sf = options.pop('_reflections', (None, None))
         updated = options.pop('_tomo_updated', None)
         cache = None
+    logging.info('Fixed-reference tomography: method=%s niter=%d boundary_passes=%d occupancy_threshold=%g',
+                 astra_method or method, niter, ncycles if grow else 1, occupancy_threshold)
+    result = cuda_tomo_refinement.reconstruct_grainmap(
+        dset_file, phase_str, DS, sparse_cuda_dict, y0, method=method, niter=niter,
+        occupancy_threshold=occupancy_threshold, **options)
+    start = timer()
+    active = sample & result['sample_mask']
+    grains = result['grains']
+    del result
     support = np.full(labels.shape, np.nan, dtype=np.float32)
+    for gid, grain in grains.items():
+        if grain['status'] != 'ok':
+            continue
+        y1, y2, x1, x2 = grain['bbox']
+        region = np.s_[0, y1:y2, x1:x2]
+        own = (labels[region] == gid) & active[region]
+        support[region][own] = grain['occupancy'][own]
+
     current = DS
-    for cycle in range(ncycles):
-        result = cuda_tomo_refinement.reconstruct_grainmap(
-            dset_file, phase_str, current, sparse_cuda_dict, y0, method=method, niter=niter,
-            occupancy_threshold=occupancy_threshold, **options)
-        active = sample & result['sample_mask']
+    for cycle in range(ncycles if grow else 1):
         owners = current['labels']
-        support[owners >= 0] = np.nan
-        for gid, grain in result['grains'].items():
-            if grain['status'] != 'ok':
-                logging.warning('Keeping grain %s unchanged (%s).', gid, grain['status'])
-                continue
-            y1, y2, x1, x2 = grain['bbox']
-            region = np.s_[0, y1:y2, x1:x2]
-            own = (owners[region] == gid) & active[region]
-            support[region][own] = grain['occupancy'][own]
         weak = (owners >= 0) & np.isfinite(support) & (support < occupancy_threshold)
+        if protect_comp is not None:
+            comp = current['completeness']
+            protected = (owners >= 0) & (~np.isfinite(comp) | (comp >= protect_comp))
+            logging.info('Tomography cycle %d: protected %d weak voxels.', cycle+1, np.count_nonzero(weak & protected))
+            weak &= ~protected
         candidates = None
         if grow:
-            candidates = _tomo_candidates(owners, result['grains'], support, active, occupancy_threshold)
-        del result
+            candidates = _tomo_candidates(owners, grains, support, active, occupancy_threshold)
         winners = None
         if candidates is not None:
             if cache is None:
@@ -3236,8 +3278,15 @@ def refine_grainmap_shape(dset_file, phase_str, DS, sparse_cuda_dict, y0, occupa
                     mask_radius_mm=np.linalg.norm(np.ptp(np.argwhere(sample[0]), axis=0)*pitch)/2.)
             score = partial(_tomo_forward_scores, cache, sparse_cuda_dict, y0=y0, is_um=is_um,
                             tol_pixel=pixel, int_factor=forward.get('int_factor', 100.), f2scan=f2scan)
+            required = min_comp
+            if protect_comp is not None:
+                # Apply the strict comparison before ranking competing grains.
+                sites = candidates[0]
+                old = comp.ravel()[sites].astype(np.float64)
+                higher = np.nextafter(old, np.inf)
+                required = np.where(protected.ravel()[sites], np.maximum(min_comp, higher), min_comp)
             winners = _validate_tomo_candidates(current, candidates, support, occupancy_threshold,
-                                                min_comp, cache, score)
+                                                required, cache, score)
         changed = weak.copy()
         proposed = 0 if candidates is None else len(np.unique(candidates[0]))
         added = moved = 0
@@ -3253,23 +3302,14 @@ def refine_grainmap_shape(dset_file, phase_str, DS, sparse_cuda_dict, y0, occupa
                      cycle+1, np.count_nonzero(changed)-added-moved, added, moved, proposed-added-moved)
         if not changed.any():
             break
-        if grow:
-            out = _clear_tomo_voxels(current, changed)
-            if winners is not None:
-                _assign_tomo_voxels(out, current, winners, cache.B0)
-            current = out
-        else:
-            # Trimming only needs updated labels until the last projection.
-            current = dict(DS, labels=np.where(weak, -1, owners))
-        if cycle + 1 < ncycles:
-            remaining = current['labels'][current['labels'] >= 0]
-            if options.get('grain_ids') is not None:
-                remaining = np.intersect1d(remaining, options['grain_ids']).astype(np.int64)
-                options['grain_ids'] = remaining
-            if not remaining.size:
-                break
-    if not grow or current is DS:
-        current = _clear_tomo_voxels(DS, (labels >= 0) & (current['labels'] < 0))
+        out = _clear_tomo_voxels(current, changed)
+        if winners is not None:
+            _assign_tomo_voxels(out, current, winners, cache.B0)
+        current = out
+    if current is DS:
+        current = _clear_tomo_voxels(DS, np.zeros_like(sample))
+    logging.info('Tomography boundary updates: %.3f s', timer() - start)
+    _log_tomo_grains(grains, labels, current['labels'])
     current['tomo_occupancy'] = support
     return current
 
@@ -3552,7 +3592,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
             sxyz = convert_pxy2sxy(pxy, pixelsize=(voxel_size, voxel_size), dim=(mask.shape[1], mask.shape[2]), is_um_by_default=is_um_by_default)
         else:
             raise ValueError("Mask must be 2D or 3D, got a shape of {}".format(mask.shape))
-        sxyz = sxyz/1000.0
+        sxyz = np.atleast_2d(sxyz)/1000.0
         if sxyz.shape[0] > max_points_per_iter:
             print("I will randomly select {} seed points from {} original points to save computing time".format(max_points_per_iter, sxyz.shape[0]))
             idx = np.random.choice(sxyz.shape[0], max_points_per_iter, replace=False)
@@ -3726,9 +3766,10 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
         logging.info("**********************************************************************")
         logging.info("**********************************************************************")
         logging.info("I am asked to run {} times with fwd_recon_last_run".format(niter_for_last_run))
+        tested_seeds = set()
         for i in range(niter_for_last_run):
             start = time.perf_counter()
-            DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin,
+            DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, pxy=tested_seeds, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin,
                                 dsmax = dsmax, hkls_sf=hkls_sf, y0 = y0, is_um_by_default = is_um_by_default, int_factor = int_factor, tol_pixel = tol_pixel, OR = OR, dmin = dmin, minComp = minComp, TrustComp = TrustComp,
                                 chunk_size_for_recon = chunk_size_for_recon, intensity_drop_off = intensity_drop_off, Nr_to_select = Nr_to_select, merge_flag = merge_flag, min_misori = min_misori,
                                 OR_nr = OR_nr, OR_gridsize = OR_gridsize, max_grid_dim = max_grid_dim, chunk_size = chunk_size, sparse_cuda_dict = sparse_cuda_dict, cuda_peakfile = cuda_peakfile,
@@ -3795,6 +3836,19 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
     return DS
 
 
+def _unique_final_seeds(pxy, tested):
+    """Keep untested (row, column) seeds in priority order, without marking them tested."""
+    pxy = np.asarray(pxy).reshape(-1, 2)
+    seen = set(tested)
+    keep = []
+    for i, point in enumerate(pxy):
+        key = tuple(point)
+        if key not in seen:
+            keep.append(i)
+            seen.add(key)
+    return pxy[keep]
+
+
 def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None, y0 = 0, pxy=None,
                        is_um_by_default = True, int_factor = 100.0, tol_pixel = 0.5, hkls_sf = None, ds_tol = 0.005, OR = None, dmin = 3, minComp = 0.45, TrustComp = 0.95, chunk_size_for_recon = 512, intensity_drop_off = 0.99,
                        Nr_to_select = 500, merge_flag = False, max_points_per_iter = 200, min_misori = 3.0, OR_nr = 8, OR_gridsize = 0.002, max_grid_dim = 2e9, chunk_size = 50, sparse_cuda_dict = None,
@@ -3814,7 +3868,9 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         dsmin (float): minimum d-star [angstrom^-1]
         dsmax (float): maximum d-star [angstrom^-1]
         y0 (float): shift of center-of-rotation in microns
-        pxy (numpy array): array of pxy pixel coordinate to be served as seeding positions, readings of [y,x] from interactive plot in jupyter notebook when origin is lower [pixel]
+        pxy: Explicit (row, column) seeds, or None for automatic selection.
+            Pass a run-local set of tested (row, column) pairs for successive
+            automatic passes. Only evaluated seeds are added to the set.
         is_um_by_default (bool): flag of y0 default unit
         int_factor (float): intensity pre-factor
         tol_pixel (float): tolerance for pixel position difference to be accepted as matched
@@ -3913,12 +3969,15 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
     if OR is None:
         OR = ori_discretize_mtex(ucell.spacegroup, plot_flag=False, verbose=verbose)
         
-    # generate seeding points
-    comp = DS['completeness'][DS['completeness']>0]
-    thres_comp = np.quantile(comp, thres_comp_frac)
-    print("The critical completeness value is {}, corresponding to {} of the voxels".format(thres_comp, thres_comp_frac))
-    mask_to_recon = create_completeness_mask(DS['completeness'], threshold=thres_comp, dmin=1)
-    if pxy is None:
+    tested_seeds = pxy if isinstance(pxy, set) else set()
+    if pxy is None or isinstance(pxy, set):
+        comp = DS['completeness'][DS['completeness'] > 0]
+        if not comp.size:
+            logging.warning('No positive completeness values for automatic final seeding.')
+            return DS
+        thres_comp = np.quantile(comp, thres_comp_frac)
+        logging.info('Final completeness quantile %g: %g', thres_comp_frac, thres_comp)
+        mask_to_recon = create_completeness_mask(DS['completeness'], threshold=thres_comp, dmin=1)
         # generate seeding points biased toward the center using distance transform + FPS
         pxy1 = generate_seeding_points(mask_to_recon, dmin=dmin, plot_flag=plot_flag, verbose=verbose)
         print("Generate {} seeding points with distance transform method".format(pxy1.shape[0]))
@@ -3927,17 +3986,21 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         print("Generate {} seeding points with local minima method".format(pxy2.shape[0]))
         # combine both
         pxy = np.concatenate([pxy2, pxy1], axis=0)
-        print("Combine both: got {} seeding points in total".format(pxy.shape[0]))
-    else:
-        pxy = np.asarray(pxy, dtype='float')
-        print("I got an input of pxy: {} seeding points".format(pxy.shape[0]))
-    
+    nr_requested = np.asarray(pxy).size//2
+    pxy = _unique_final_seeds(pxy, tested_seeds)
+    logging.info('Final seeds: %d proposed, %d new, %d repeated.', nr_requested, len(pxy), nr_requested-len(pxy))
     if len(pxy) == 0:
-        logging.warning("No seeding points found, skipping this iteration")
         return DS
 
-    # initial completeness loss
-    comp_loss0 = 1 - np.sum(comp) / mask_ind.shape[0]
+    sample = np.asarray(DS['mask'], dtype=bool)
+    if sample.ndim == 2 and DS['completeness'].ndim == 3:
+        sample = sample[None]
+    if sample.shape != DS['completeness'].shape:
+        raise ValueError('Sample mask must match the completeness grid.')
+    nr_total = np.count_nonzero(sample)
+    if not nr_total:
+        return DS
+    comp_loss0 = 1. - np.nansum(DS['completeness'][sample], dtype=np.float64)/nr_total
 
     if plot_flag:
         f, a = plt.subplots(1, 2, sharex=True, sharey=True, figsize=(12,6))
@@ -3952,7 +4015,7 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         sxyz = convert_pxy2sxy(pxy, pixelsize=(voxel_size, voxel_size), dim=(mask.shape[1], mask.shape[2]), is_um_by_default=is_um_by_default)
     else:
         raise ValueError("Mask must be 2D or 3D, got a shape of {}".format(mask.shape))
-    sxyz = sxyz/1000.0
+    sxyz = np.atleast_2d(sxyz)/1000.0
     if sxyz.shape[0] > max_points_per_iter:
         print("I will randomly select {} seed points from {} original points to save computing time".format(max_points_per_iter, sxyz.shape[0]))
         idx = np.random.choice(sxyz.shape[0], max_points_per_iter, replace=False)
@@ -3962,13 +4025,14 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
     niter_no_improvement = 0 # number of no improvement during the reconstruction
     for (j, pos0) in enumerate(sxyz):
         # first computation of the completeness for the seeding point
-        start_j = time.perf_counter()
+        start_j = timer()
         indices = [0] + pxy[j, :].astype(int).tolist()
         logging.info("Testing position no. {} / {}, pos0 = {} mm, indices = {} ......".format(j, sxyz.shape[0], pos0, indices))
         fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR, pos0 = pos0, hkls_sf=hkls_sf,
                                                                        y0=y0, is_um_by_default=is_um_by_default, int_factor=int_factor, tol_pixel=tol_pixel,
                                                                        max_grid_dim = max_grid_dim, chunk_size=chunk_size,
                                                                        sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose)
+        tested_seeds.add(tuple(pxy[j]))
         if verbose >= 2 and plot_flag:
             plt.figure()
             plt.hist(fwd_comp[:,2])
@@ -4047,28 +4111,23 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         orientation_batches = [
             OR_all_candidates['U'][k*chunk_size_for_recon:min((k + 1)*chunk_size_for_recon, nr_Us)]
             for k in range(max_iter)]
-        score = partial(cuda_forward_comp.ds_fwd_voxel, dset_file, phase_str, dsmax=dsmax,
+        score = partial(cuda_forward_comp.ds_fwd_voxel, dset_file, phase_str, dsmax=dsmax, voxel_size=voxel_size,
                         tol_pixel=tol_pixel, sparse_cuda_dict=sparse_cuda_dict, hkls_sf=hkls_sf, y0=y0,
                         is_um_by_default=is_um_by_default, sample_mask_file=sample_mask_file,
                         intensity_drop_off=intensity_drop_off, twin_recon=twin_recon, verbose=verbose)
         seed_yx = (int(pxy[j, 0]), int(pxy[j, 1]))
         DS = _score_regional_batches(DS, mask, seed_yx, sparse_cuda_dict['rows'].shape[0],
                                      orientation_batches, score, regional_tile_size, minComp, verbose)
-        end_j = time.perf_counter()
+        comp_loss = 1. - np.nansum(DS['completeness'][sample], dtype=np.float64)/nr_total
+        if abs(comp_loss0 - comp_loss) <= 1e-5:
+            niter_no_improvement += 1
+        else:
+            niter_no_improvement = 0
+            comp_loss0 = comp_loss
         if verbose >= 0:
-            ind_mask = np.where(DS['mask'])
-            nr_total = np.count_nonzero(DS['mask'])                
-            if nr_total > 0:
-                comp_loss = 1.0 - np.nansum(DS['completeness'][ind_mask], dtype=np.float64)/nr_total
-                int_corr_mean = np.nansum(DS['intensity'][ind_mask], dtype=np.float64)/nr_total
-                logging.info("*********************************** comp_loss = {} *********************************************".format(comp_loss))
-                logging.info("*********************************** int_corr_mean = {} *********************************************".format(int_corr_mean))
-                if np.abs(comp_loss0-comp_loss) <= 1e-5:
-                    niter_no_improvement += 1
-                else:
-                    comp_loss0 = comp_loss
-            
-            logging.info("*********************************** execution time = {:.2f} s *********************************************".format(end_j - start_j))
+            int_corr_mean = np.nansum(DS['intensity'][sample], dtype=np.float64)/nr_total
+            logging.info('comp_loss = %g, int_corr_mean = %g, execution time = %.2f s',
+                         comp_loss, int_corr_mean, timer() - start_j)
         if niter_no_improvement > 20:
             logging.info("*********************************** exit the reconstruction because niter_no_improvement > 20 *****************************************")
             break
@@ -4513,7 +4572,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
                         # find out the diffraction position
                         if np.any(voxel_mask_coarse):
                             DS, coarse_result = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
-                                                                       voxel_mask = voxel_mask_coarse, is_um_by_default=is_um_by_default,
+                                                                       voxel_size=voxel_size, voxel_mask = voxel_mask_coarse, is_um_by_default=is_um_by_default,
                                                                        sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
                                                                        sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
                         else:
@@ -4556,7 +4615,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
                                         continue
                                     tile_mask[region] = voxel_mask[region]
                                     DS, tile_result = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS,
-                                                                        dsmax=dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf,
+                                                                        voxel_size=voxel_size, dsmax=dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf,
                                                                         y0=y0, is_um_by_default=is_um_by_default,
                                                                         sparse_cuda_dict=sparse_cuda_dict,
                                                                         intensity_drop_off=intensity_drop_off,
@@ -4566,7 +4625,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
                                     tile_mask[region] = False
                     else:
                         DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
-                                                                   voxel_mask = None, is_um_by_default=is_um_by_default,
+                                                                   voxel_size=voxel_size, voxel_mask = None, is_um_by_default=is_um_by_default,
                                                                    sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
                                                                    sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
                 if verbose >= 0:
@@ -4613,12 +4672,13 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         logging.info("**********************************************************************")
         logging.info("I am asked to run {} times with fwd_recon_last_run".format(niter_for_last_run))
         OR_rest = {'U': U_rest, 'len': len(U_rest)}
+        tested_seeds = set()
         for i in range(niter_for_last_run):
             if OR_rest['len'] == 0:
                 logging.info("No remaining orientations; skipping the final runs.")
                 break
             start = time.perf_counter()
-            DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin, dsmax = dsmax,
+            DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, pxy=tested_seeds, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin, dsmax = dsmax,
                             y0 = y0, is_um_by_default = is_um_by_default, tol_pixel = tol_pixel, OR = OR_rest, dmin = dmin, minComp = minComp, chunk_size_for_recon = chunk_size_for_recon, max_points_per_iter = max_points_per_iter, hkls_sf = hkls_sf,
                             intensity_drop_off = intensity_drop_off, Nr_to_select = Nr_to_select, merge_flag = merge_flag, min_misori = min_misori, OR_nr = OR_nr, OR_gridsize = OR_gridsize,
                             max_grid_dim = max_grid_dim, chunk_size = chunk_size, sparse_cuda_dict = sparse_cuda_dict, cuda_peakfile = cuda_peakfile, f2scan = f2scan, twin_recon = twin_recon,
@@ -5127,7 +5187,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                         # find out the diffraction position
                         if np.any(voxel_mask_coarse):
                             DS, coarse_result = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
-                                                                       voxel_mask = voxel_mask_coarse, is_um_by_default=is_um_by_default,
+                                                                       voxel_size=voxel_size, voxel_mask = voxel_mask_coarse, is_um_by_default=is_um_by_default,
                                                                        sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
                                                                        sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
                         else:
@@ -5170,7 +5230,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                                         continue
                                     tile_mask[region] = voxel_mask[region]
                                     DS, tile_result = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS,
-                                                                        dsmax=dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf,
+                                                                        voxel_size=voxel_size, dsmax=dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf,
                                                                         y0=y0, is_um_by_default=is_um_by_default,
                                                                         sparse_cuda_dict=sparse_cuda_dict,
                                                                         intensity_drop_off=intensity_drop_off,
@@ -5180,7 +5240,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                                     tile_mask[region] = False
                     else:
                         DS, fwd_voxel = cuda_forward_comp.ds_fwd_voxel(dset_file, phase_str, Us_test, DS=DS, dsmax = dsmax, tol_pixel=tol_pixel, hkls_sf=hkls_sf, y0=y0,
-                                                                   voxel_mask = None, is_um_by_default=is_um_by_default,
+                                                                   voxel_size=voxel_size, voxel_mask = None, is_um_by_default=is_um_by_default,
                                                                    sparse_cuda_dict=sparse_cuda_dict, intensity_drop_off=intensity_drop_off,
                                                                    sample_mask_file = sample_mask_file, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
                 U_tested = np.concatenate((U_tested, U_match))
@@ -5231,12 +5291,13 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         logging.info("**********************************************************************")
         logging.info("**********************************************************************")
         logging.info("I am asked to run {} times with fwd_recon_last_run".format(niter_for_last_run))
+        tested_seeds = set()
         for i in range(niter_for_last_run):
             if OR_rest['len'] == 0:
                 logging.info("No remaining orientations; skipping the final runs.")
                 break
             start = time.perf_counter()
-            DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin, dsmax = dsmax,
+            DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, pxy=tested_seeds, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin, dsmax = dsmax,
                             y0 = y0, is_um_by_default = is_um_by_default, tol_pixel = tol_pixel, OR = OR_rest, dmin = dmin, minComp = minComp, chunk_size_for_recon = chunk_size_for_recon, max_points_per_iter = max_points_per_iter, hkls_sf = hkls_sf,
                             intensity_drop_off = intensity_drop_off, Nr_to_select = Nr_to_select, merge_flag = merge_flag, min_misori = min_misori, OR_nr = OR_nr, OR_gridsize = OR_gridsize,
                             max_grid_dim = max_grid_dim, chunk_size = chunk_size, sparse_cuda_dict = sparse_cuda_dict, cuda_peakfile = cuda_peakfile, f2scan=f2scan, twin_recon = twin_recon,

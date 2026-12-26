@@ -790,7 +790,7 @@ class ReconstructionGPU(object):
             raise ValueError("Provide between one and 2**24-1 candidate orientations")
         Us = _float_array(orientations, "orientations")
         # Validate candidate matrices without constructing a Cartesian product.
-        positions = (rows[:, :3] - (dims // 2) + 0.5) * voxel_size_um / 1000
+        positions = (rows[:, :3] - (dims - 1)*0.5) * voxel_size_um / 1000
         if len(rows):
             self._combinations(positions, np.broadcast_to(np.eye(3), (len(rows), 3, 3)), None)
         _, Us, bases = self._combinations(np.zeros((len(Us), 3)), Us, Bs)

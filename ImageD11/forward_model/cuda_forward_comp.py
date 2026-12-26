@@ -933,9 +933,10 @@ __global__ void forward_voxel_kernel(
     const int dim_z = (int)param[25];
     const float voxel_size = param[26];
 
-    pos[0] = (xn - dim_x/2 + 0.5f) * voxel_size / 1000.0f;
-    pos[1] = (yn - dim_y/2 + 0.5f) * voxel_size / 1000.0f;
-    pos[2] = (zn - dim_z/2 + 0.5f) * voxel_size / 1000.0f;
+    // Centre voxel indices on (N-1)/2, including z=0 for a single slice.
+    pos[0] = (xn - (dim_x - 1)*0.5f) * voxel_size / 1000.0f;
+    pos[1] = (yn - (dim_y - 1)*0.5f) * voxel_size / 1000.0f;
+    pos[2] = (zn - (dim_z - 1)*0.5f) * voxel_size / 1000.0f;
 
     // --- per-thread local best ---
     float best_comp = -FLT_MAX;
