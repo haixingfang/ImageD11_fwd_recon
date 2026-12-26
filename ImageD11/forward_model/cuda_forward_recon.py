@@ -107,7 +107,7 @@ def _build_recon_cache(dset_file, phase_str, sample_mask_file, voxel_size,
                        dsmax, y0, is_um_by_default, SF_normalized,
                        twin_recon, f2scan, ds=None, sparse_cuda_dict=None,
                        ds_tol=0.005, chunk_size=50, cuda_peakfile='sparse_cuda.h5',
-                       prefiltered=False, verbose=1, hkls=None, hkls_sf=None):
+                       prefiltered=False, verbose=1, hkls=None, hkls_sf=None, mask_radius_mm=None):
     """Load all phase/geometry/mask quantities once for a reconstruction run.
 
     The body mirrors the original inline reading logic line by line so numeric
@@ -130,18 +130,18 @@ def _build_recon_cache(dset_file, phase_str, sample_mask_file, voxel_size,
     if voxel_size is None:
         voxel_size = ds.ystep
 
-    if sample_mask_file is None:
-        sample_mask_file = os.path.join(ds.analysispath, 'sample_mask.edf')
-    elif not os.path.isabs(sample_mask_file):
-        sample_mask_file = os.path.join(ds.analysispath, sample_mask_file)
-    if verbose >= 0:
-        logging.info("Loading sample mask from {}".format(sample_mask_file))
-    mask = np.rot90(fabio.open(sample_mask_file).data)
-    mask_ind = np.argwhere(mask)
-    if is_um_by_default:
-        Rmax_from_mask = voxel_size/1000*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2
-    else:
-        Rmax_from_mask = voxel_size*np.sqrt(np.sum((np.max(mask_ind, axis=0) - np.min(mask_ind, axis=0))**2))/2
+    Rmax_from_mask = mask_radius_mm
+    if Rmax_from_mask is None:
+        if sample_mask_file is None:
+            sample_mask_file = os.path.join(ds.analysispath, 'sample_mask.edf')
+        elif not os.path.isabs(sample_mask_file):
+            sample_mask_file = os.path.join(ds.analysispath, sample_mask_file)
+        if verbose >= 0:
+            logging.info("Loading sample mask from {}".format(sample_mask_file))
+        mask = np.rot90(fabio.open(sample_mask_file).data)
+        mask_ind = np.argwhere(mask)
+        pitch = voxel_size/1000. if is_um_by_default else voxel_size
+        Rmax_from_mask = pitch*np.sqrt(np.sum(np.ptp(mask_ind, axis=0)**2))/2
 
     ttheta = np.arctan(np.sqrt((p['detysize']/2*p['pixelysize'])**2 + (p['detzsize']/2*p['pixelzsize'])**2) / p['Lsam2det'])
     if dsmax is None:
@@ -166,7 +166,7 @@ def _build_recon_cache(dset_file, phase_str, sample_mask_file, voxel_size,
                 logging.error("Failed to compute hkls_sf: {}".format(e))
                 logging.info("I am going to roughly estimate the structure factor")
                 _, hkls = forward_model.get_hkls(ucell, dsmax=dsmax, verbose=verbose)
-                hkls_sf = np.array(hkls.shape[0], dtype='float')
+                hkls_sf = np.empty(hkls.shape[0], dtype='float')
                 for i, hkl in enumerate(hkls):
                     hkls_sf[i] = 1 / (hkl[0]**2 + hkl[1]**2 + hkl[2]**2)
                 hkls_sf = hkls_sf/max(hkls_sf)*100
@@ -3000,14 +3000,124 @@ def _score_regional_batches(DS, mask, seed_yx, nr_sparse, orientation_batches, s
                                                    score, regional_tile_size, minComp, verbose)
 
 
+def _tomo_forward_scores(cache, sparse, pos, u, b, y0, is_um, tol_pixel, int_factor, f2scan):
+    """Score paired xyz (mm), U and B trials with the indexing CUDA kernel."""
+    comp = cuda_forward_comp
+    p = cache.p
+    nr_rot, nr_hkl = cache.nr_rot, len(cache.hkls)
+    if nr_rot != sparse['nr_rot_per_dty'] or nr_rot < 2 or len(sparse['dtys']) < 2:
+        raise ValueError('Check rotation frames and translations for forward validation.')
+    param = [p['Energy'], nr_rot, nr_hkl, p['Lsam2det'], p['dety00'], p['detz00'], p['dety0'], p['detz0'],
+             p['pixelysize'], p['pixelzsize'], p['detysize'], p['detzsize'], p['BeamStopY'][0], p['BeamStopY'][1],
+             p['BeamStopZ'][0], p['BeamStopZ'][1], y0/1000. if is_um else y0, int_factor, cache.Rmax_from_mask,
+             cache.flip_lr_flag, cache.flip_ud_flag, len(sparse['dtys']), tol_pixel, int(f2scan)]
+    ranges = comp._scoring_dty_ranges(sparse, nr_rot, nr_hkl)
+    totals = np.zeros((len(pos), 8), dtype=np.float64)
+    for chunk in comp._dty_chunks(sparse, cache.rot_start_each_dty, is_um, ranges):
+        calc = comp._chunk_calculator(cache.hkls, cache.hkls_sf, cache.hkls_weight, chunk,
+                                      cache.rot_angles, cache.RotDet, param)
+        try:
+            for start in range(0, len(pos), 65536):
+                part = slice(start, start + 65536)
+                totals[part] += calc.run(pos[part], u[part], cache.S, b[part])
+        finally:
+            calc.cleanup()
+    return comp._finalize_chunk_scores(totals)
+
+
+def _tomo_candidates(labels, grains, support, sample, threshold):
+    """One layer per cycle. Try each face neighbour's U at the target site."""
+    empty = (labels < 0) | ~np.isfinite(labels)
+    rows = []
+    nx = labels.shape[2]
+    for gid, grain in grains.items():
+        if grain['status'] != 'ok':
+            continue
+        y1, y2, x1, x2 = grain['bbox']
+        region = np.s_[0, y1:y2, x1:x2]
+        own = labels[region] == gid
+        old = support[region]
+        occ = np.asarray(grain['occupancy'], dtype=support.dtype)
+        # Unknown owners (including unselected grains) cannot be displaced.
+        target = sample[region] & ~own & np.isfinite(occ) & (occ >= threshold)
+        target &= empty[region] | (np.isfinite(old) & (occ > old))
+        y, x = np.nonzero(target)
+        if not y.size:
+            continue
+        donor = np.pad(own & np.isfinite(old) & (old >= threshold), 1, mode='constant')
+        sites = (y+y1)*nx + x+x1
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            keep = donor[y+1+dy, x+1+dx]
+            if keep.any():
+                rows.append((sites[keep], sites[keep] + dy*nx + dx, occ[y[keep], x[keep]]))
+    if rows:
+        return tuple(np.concatenate(col) for col in zip(*rows))
+
+
+def _validate_tomo_candidates(DS, candidates, support, threshold, min_comp, cache, score):
+    """Require forward support at each new position. Recheck competing owners together."""
+    sites, sources, occupancy = candidates
+    labels = DS['labels'].ravel()
+    old = support.ravel()[sites]
+    protected = old >= threshold
+    incumbents, inverse = np.unique(sites[protected], return_inverse=True)
+    targets = np.r_[sites, incumbents]
+    rotations = DS['U'].reshape(-1, 3, 3)[np.r_[sources, incumbents]]
+    basis = np.tile(cache.B0, (len(targets), 1, 1))
+    basis[len(sites):] = DS['B'].reshape(-1, 3, 3)[incumbents]
+    zyx = np.column_stack(np.unravel_index(targets, support.shape))
+    pos = (zyx - np.asarray(support.shape)/2. + 0.5)*DS['voxel_size']
+    if DS.get('voxel_size_unit', 'um') in ('um', b'um'):
+        pos = pos/1000.
+    usable = np.isfinite(rotations).all(axis=(1, 2)) & np.isfinite(basis).all(axis=(1, 2))
+    if not usable.any():
+        return None
+    scores = np.full((len(targets), 4), np.nan)
+    scores[usable] = score(pos[usable, ::-1], rotations[usable], basis[usable])
+    trials = scores[:len(sites)]
+    valid = (np.isfinite(trials).all(axis=1) & (trials[:, 0] > 0) & (trials[:, 1] > 0)
+             & (trials[:, 2] >= min_comp))
+    incumbent = scores[len(sites):][inverse]
+    valid[protected] &= (incumbent[:, 0] > 0) & (trials[protected, 2] > incumbent[:, 2])
+    if not valid.any():
+        return None
+    # Among validated proposals prefer higher occupancy, completeness, then intensity.
+    # Break exact ties by smaller grain ID and source index, independent of grain order.
+    ii = np.flatnonzero(valid)
+    order = np.lexsort((sources[ii], labels[sources[ii]], -trials[ii, 3], -trials[ii, 2],
+                        -occupancy[ii], sites[ii]))
+    ii = ii[order]
+    win = ii[np.r_[True, np.diff(sites[ii]) != 0]]
+    return (np.unravel_index(sites[win], support.shape), np.unravel_index(sources[win], support.shape),
+            occupancy[win], trials[win])
+
+
+def _assign_tomo_voxels(out, current, winners, B0):
+    """Transfer the winning orientation, never the donor's strain or scores."""
+    dst, src, _, scores = winners
+    for key in ('labels', 'phase_ids', 'U', 'Rod', 'euler', 'ipf_x', 'ipf_y', 'ipf_z'):
+        if key in out:
+            out[key][dst] = current[key][src]
+    out['B'][dst] = B0
+    ub = np.matmul(out['U'][dst], B0)
+    if 'UB' in out:
+        out['UB'][dst] = ub
+    if 'UBI' in out:
+        out['UBI'][dst] = np.linalg.inv(ub)
+    for key, col in (('nuniq', 1), ('completeness', 2), ('intensity', 3)):
+        if key in out:
+            out[key][dst] = scores[:, col]
+
+
 def _clear_tomo_voxels(DS, removed):
     """Reset rejected voxels to the empty ds_fwd_voxel state on a copy."""
     out = dict(DS)
-    zero = ('ipf_x', 'ipf_y', 'ipf_z')
+    zero = ('ipf_x', 'ipf_y', 'ipf_z', 'strain_updated', 'orientation_updated', 'rotation_rad', 'strain_active')
     ids = ('labels', 'phase_ids')
     fields = ('U', 'B', 'UB', 'UBI', 'Rod', 'euler', 'unitcell', 'mt', 'completeness',
               'intensity', 'nuniq', 'npks', 'eps_sample', 'eps_crystal', 'eps_devia',
-              'eps_hydro', 'sig_sample', 'sig_crystal', 'sig_mises')
+              'eps_hydro', 'sig_sample', 'sig_crystal', 'sig_mises', 'eps_sample_original',
+              'strain_min_information', 'strain_condition', 'strain_regularization_factor')
     for key in ids + zero + fields:
         if key not in DS:
             continue
@@ -3030,7 +3140,7 @@ def _clear_tomo_voxels(DS, removed):
 
 def refine_grainmap_shape(dset_file, phase_str, DS, sparse_cuda_dict, y0, occupancy_threshold,
                           niter=30, method='astra', astra_method=None, ncycles=1, **options):
-    """Trim merged grains using the measured intensity of their own reflections.
+    """Refine merged grains using their jointly matched diffraction intensities.
     Args:
         dset_file, phase_str: Scan dataset and phase used for forward projection.
         DS: Merged single-slice map with mask, labels, U, B and voxel_size in um.
@@ -3041,12 +3151,18 @@ def refine_grainmap_shape(dset_file, phase_str, DS, sparse_cuda_dict, y0, occupa
         method: 'astra' (GPU by default) or explicit 'mlem' for CPU backprojection.
         astra_method: Iterative ASTRA algorithm, default EM_CUDA.
         ncycles: Maximum projection, matching and shape updates. Stop if unchanged.
-            Each cycle runs niter iterations per grain. Rejected voxels stay empty.
-        options: Other reconstruct_grainmap settings, e.g. tol_pixel, tol_dty (um),
+            Each cycle runs niter iterations per grain.
+        options: grow=True also permits one layer of growth per cycle. Test the
+            orientations of supported face neighbours at the target with CUDA
+            and strain-free B0. Require minComp (standalone default 0.45) with
+            validation_tol_pixel (default 0.5 px), f2scan and twin_recon as in
+            indexing. A supported owner loses only on strictly better occupancy
+            and completeness. Unknown and unselected owners are protected.
+            Other reconstruct_grainmap settings include tol_pixel, tol_dty (um),
             tol_omega (deg), assignment, projection_batch or precomputed fwd_peaks.
     Returns:
         out: DS copy with unsupported voxels cleared. tomo_occupancy records the
-            original grain's relative contrast. NaN means no decision was possible.
+            winning or last evaluated contrast. NaN means no decision was possible.
     """
     from ImageD11.forward_model import cuda_tomo_refinement
     if isinstance(niter, (bool, np.bool_)) or not isinstance(niter, (int, np.integer)) or niter < 1:
@@ -3068,44 +3184,94 @@ def refine_grainmap_shape(dset_file, phase_str, DS, sparse_cuda_dict, y0, occupa
     if ncycles > 1 and options.get('fwd_peaks') is not None:
         raise ValueError('Multiple cycles require fresh forward projections. Omit fwd_peaks.')
 
+    grow = options.pop('grow', False)
+    if not isinstance(grow, (bool, np.bool_)):
+        raise ValueError('grow must be boolean.')
+    if grow:
+        min_comp = options.pop('minComp', 0.45)
+        pixel = options.pop('validation_tol_pixel', 0.5)
+        if not 0 < min_comp <= 1 or not np.isfinite(pixel) or pixel <= 0:
+            raise ValueError('Supply minComp in (0, 1] and a positive validation_tol_pixel.')
+        if options.get('margin', 25) < 1:
+            raise ValueError('Growth requires at least one pixel of reconstruction margin.')
+        is_um = options.get('sparse_dty_unit', 'um') == 'um'
+        f2scan = options.pop('f2scan', False)
+        twin = options.pop('twin_recon', False)
+        forward = options.get('forward_options') or {}
+        hkls, hkls_sf = options.pop('_reflections', (None, None))
+        updated = options.pop('_tomo_updated', None)
+        cache = None
     support = np.full(labels.shape, np.nan, dtype=np.float32)
-    removed = np.zeros(labels.shape, dtype=bool)
     current = DS
     for cycle in range(ncycles):
         result = cuda_tomo_refinement.reconstruct_grainmap(
             dset_file, phase_str, current, sparse_cuda_dict, y0, method=method, niter=niter,
             occupancy_threshold=occupancy_threshold, **options)
-        # Only intensity assigned to the voxel's own grain can support its orientation.
-        support[~removed] = np.nan
+        active = sample & result['sample_mask']
+        owners = current['labels']
+        support[owners >= 0] = np.nan
         for gid, grain in result['grains'].items():
             if grain['status'] != 'ok':
                 logging.warning('Keeping grain %s unchanged (%s).', gid, grain['status'])
                 continue
             y1, y2, x1, x2 = grain['bbox']
             region = np.s_[0, y1:y2, x1:x2]
-            own = (current['labels'][region] == gid) & sample[region] & result['sample_mask'][region]
+            own = (owners[region] == gid) & active[region]
             support[region][own] = grain['occupancy'][own]
+        weak = (owners >= 0) & np.isfinite(support) & (support < occupancy_threshold)
+        candidates = None
+        if grow:
+            candidates = _tomo_candidates(owners, result['grains'], support, active, occupancy_threshold)
         del result
-        evaluated = np.isfinite(support) & ~removed
-        weak = evaluated & (support < occupancy_threshold)
-        logging.info('Tomography cycle %d: removed %d of %d evaluated voxels after %d iterations.',
-                     cycle + 1, np.count_nonzero(weak), np.count_nonzero(evaluated), niter)
-        if not weak.any():
+        winners = None
+        if candidates is not None:
+            if cache is None:
+                pitch = np.broadcast_to(np.asarray(DS['voxel_size'], dtype=float), (3,))[-2:]
+                if DS.get('voxel_size_unit', 'um') in ('um', b'um'):
+                    pitch = pitch/1000.
+                cache = _build_recon_cache(
+                    dset_file, phase_str, None, pitch, forward.get('dsmax'), y0, is_um,
+                    forward.get('SF_normalized'), twin, f2scan, sparse_cuda_dict=sparse_cuda_dict,
+                    hkls=hkls, hkls_sf=hkls_sf,
+                    mask_radius_mm=np.linalg.norm(np.ptp(np.argwhere(sample[0]), axis=0)*pitch)/2.)
+            score = partial(_tomo_forward_scores, cache, sparse_cuda_dict, y0=y0, is_um=is_um,
+                            tol_pixel=pixel, int_factor=forward.get('int_factor', 100.), f2scan=f2scan)
+            winners = _validate_tomo_candidates(current, candidates, support, occupancy_threshold,
+                                                min_comp, cache, score)
+        changed = weak.copy()
+        proposed = 0 if candidates is None else len(np.unique(candidates[0]))
+        added = moved = 0
+        if winners is not None:
+            dst = winners[0]
+            changed[dst] = True
+            if updated is not None:
+                updated[dst] = True
+            support[dst] = winners[2]
+            moved = np.count_nonzero(owners[dst] >= 0)
+            added = len(dst[0]) - moved
+        logging.info('Tomography cycle %d: removed %d, added %d, reassigned %d, rejected %d candidate sites.',
+                     cycle+1, np.count_nonzero(changed)-added-moved, added, moved, proposed-added-moved)
+        if not changed.any():
             break
-        removed |= weak
+        if grow:
+            out = _clear_tomo_voxels(current, changed)
+            if winners is not None:
+                _assign_tomo_voxels(out, current, winners, cache.B0)
+            current = out
+        else:
+            # Trimming only needs updated labels until the last projection.
+            current = dict(DS, labels=np.where(weak, -1, owners))
         if cycle + 1 < ncycles:
-            # Projection reads U and B only at valid labels. Clear all fields once on exit.
-            current = dict(DS, labels=np.where(removed, -1, labels))
             remaining = current['labels'][current['labels'] >= 0]
             if options.get('grain_ids') is not None:
-                remaining = np.intersect1d(remaining, options['grain_ids'])
+                remaining = np.intersect1d(remaining, options['grain_ids']).astype(np.int64)
                 options['grain_ids'] = remaining
             if not remaining.size:
                 break
-
-    out = _clear_tomo_voxels(DS, removed)
-    out['tomo_occupancy'] = support
-    return out
+    if not grow or current is DS:
+        current = _clear_tomo_voxels(DS, (labels >= 0) & (current['labels'] < 0))
+    current['tomo_occupancy'] = support
+    return current
 
 
 def _prepare_indexing_sparse(sparse, tomo_options, is_um_by_default, verbose):
@@ -3140,7 +3306,8 @@ def _merge_settings(merge_flag):
 
 def _final_grainmap(DS, ucell, phase_id, voxel_size, min_misori, plot_flag, tomo_options,
                     dset_file, phase_str, sparse_cuda_dict, y0, is_um_by_default, dsmax,
-                    SF_normalized, max_grid_dim, verbose):
+                    SF_normalized, max_grid_dim, verbose, minComp=0.45, tol_pixel=0.5, f2scan=False,
+                    twin_recon=False, hkls=None, hkls_sf=None, int_factor=100.):
     """Merge once after the last indexing pass and build both outputs from the same map."""
     if tomo_options is None:
         try:
@@ -3156,12 +3323,27 @@ def _final_grainmap(DS, ucell, phase_id, voxel_size, min_misori, plot_flag, tomo
     projection.update(options.pop('forward_options', {}) or {})
     options.setdefault('verbose', verbose)
     options.setdefault('sparse_dty_unit', 'um' if is_um_by_default else 'mm')
+    if options.get('grow'):
+        options.setdefault('minComp', minComp)
+        options.setdefault('validation_tol_pixel', tol_pixel)
+        options.setdefault('f2scan', f2scan)
+        options.setdefault('twin_recon', twin_recon)
+        projection.setdefault('int_factor', int_factor)
+        if not set(tomo_options.get('forward_options') or {}).intersection(('dsmax', 'SF_normalized')):
+            options['_reflections'] = (hkls, hkls_sf)
     DS = _merge_grain_labels(DS, ucell, True, 5, min_misori, strict=True)
+    if options.get('grow'):
+        # Remember even sites that return to the original grain in a later cycle.
+        options['_tomo_updated'] = np.zeros(DS['labels'].shape, dtype=bool)
     DS = refine_grainmap_shape(dset_file, phase_str, DS, sparse_cuda_dict, y0,
                                forward_options=projection, **options)
     # Keep both established HDF5 layouts. Standalone callers retain the score map.
     DS.pop('tomo_occupancy', None)
-    return _make_tensor_map(DS, ucell, phase_id, voxel_size, plot_flag)
+    tensor_map, DS = _make_tensor_map(DS, ucell, phase_id, voxel_size, plot_flag)
+    if options.get('grow'):
+        # B0 initializes forward projection. It is not a measured zero strain.
+        tensor_map.eps_sample[options['_tomo_updated']] = np.nan
+    return tensor_map, DS
 
 
 def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id = 0, voxel_size = None, dsmin = None, dsmax = None, y0 = 0, is_um_by_default = True,
@@ -3208,7 +3390,8 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                                     default is 0.99 meaning this parameter does little role in indexing because two small value would result in missing reconstructing grains
         Nr_to_select (int): number of the top orientation to be selected as candidates, 500 by default
         merge_flag (bool or dict): Merge at intermediate passes if True. For final
-            shape refinement use dict(tomo_options=dict(niter=30, occupancy_threshold=0.5)).
+            shape refinement use dict(tomo_options=dict(niter=30, occupancy_threshold=0.5,
+            grow=True)). Omit grow for trimming only.
             Set intermediate=True in that dict to also merge at intermediate passes.
         max_points_per_iter (int): maximum number of seed points allowed for each iteration
         min_misori (float): minimum misorientation to identify different grains [deg]
@@ -3578,7 +3761,8 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
     try:
         tensor_map, DS = _final_grainmap(DS, ucell, phase_id, voxel_size, min_misori, plot_flag, tomo_options,
                                           dset_file, phase_str, sparse_cuda_dict, y0, is_um_by_default,
-                                          dsmax, SF_normalized, max_grid_dim, verbose)
+                                          dsmax, SF_normalized, max_grid_dim, verbose, minComp, tol_pixel,
+                                          f2scan, twin_recon, hkls, hkls_sf, int_factor)
         
         h5name_tensor_map = os.path.join(ds.analysispath, ds.dsname + '_fwd_tmap_' + phase_str + '.h5')
         h5name_DS = os.path.join(ds.analysispath, ds.dsname + '_fwd_DS.h5')
@@ -4117,7 +4301,8 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
                                     default is 0.99 meaning this parameter does little role in indexing because two small value would result in missing reconstructing grains
         Nr_to_select (int): number of the top orientation to be selected as candidates, 500 by default
         merge_flag (bool or dict): Merge at intermediate passes if True. For final
-            shape refinement use dict(tomo_options=dict(niter=30, occupancy_threshold=0.5)).
+            shape refinement use dict(tomo_options=dict(niter=30, occupancy_threshold=0.5,
+            grow=True)). Omit grow for trimming only.
             Set intermediate=True in that dict to also merge at intermediate passes.
         min_misori (float): minimum misorientation to identify different grains [deg]
         OR_nr (int): nr input for ori_local_sampling, 8 by default to give 730 orientations
@@ -4463,7 +4648,8 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
     try:
         tensor_map, DS = _final_grainmap(DS, ucell, phase_id, voxel_size, min_misori, plot_flag, tomo_options,
                                           dset_file, phase_str, sparse_cuda_dict, y0, is_um_by_default,
-                                          dsmax, SF_normalized, max_grid_dim, verbose)
+                                          dsmax, SF_normalized, max_grid_dim, verbose, minComp, tol_pixel,
+                                          f2scan, twin_recon, hkls, hkls_sf)
         h5name_tensor_map = os.path.join(ds.analysispath, ds.dsname + '_fwdG_tmap_' + phase_str + '.h5')
         h5name_DS = os.path.join(ds.analysispath, ds.dsname + '_fwdG_DS.h5')
         
@@ -4729,7 +4915,8 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                                     default is 0.99 meaning this parameter does little role in indexing because two small value would result in missing reconstructing grains
         Nr_to_select (int): number of the top orientation to be selected as candidates, 500 by default
         merge_flag (bool or dict): Merge at intermediate passes if True. For final
-            shape refinement use dict(tomo_options=dict(niter=30, occupancy_threshold=0.5)).
+            shape refinement use dict(tomo_options=dict(niter=30, occupancy_threshold=0.5,
+            grow=True)). Omit grow for trimming only.
             Set intermediate=True in that dict to also merge at intermediate passes.
         min_misori (float): minimum misorientation to identify different grains [deg]
         OR_nr (int): nr input for ori_local_sampling, 8 by default to give 730 orientations
@@ -5081,7 +5268,8 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
     try:
         tensor_map, DS = _final_grainmap(DS, ucell, phase_id, voxel_size, min_misori, plot_flag, tomo_options,
                                           dset_file, phase_str, sparse_cuda_dict, y0, is_um_by_default,
-                                          dsmax, SF_normalized, max_grid_dim, verbose)
+                                          dsmax, SF_normalized, max_grid_dim, verbose, minComp, tol_pixel,
+                                          f2scan, twin_recon, hkls, hkls_sf)
         h5name_tensor_map = os.path.join(ds.analysispath, ds.dsname + '_fwdI_tmap_' + phase_str + '.h5')
         h5name_DS = os.path.join(ds.analysispath, ds.dsname + '_fwdI_DS.h5')
         
