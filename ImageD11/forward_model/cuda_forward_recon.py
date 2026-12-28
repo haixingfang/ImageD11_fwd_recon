@@ -3398,6 +3398,9 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
     calls cuda code in cuda_forward_comp.py
     Main and final passes share tested seed coordinates for each orientation
     search within this invocation. A new reconstruction starts with empty history.
+    DS checkpoints retain the last main batch and store all evaluated seeds in
+    recon_para/seed_history in scoring order. Iterations are zero-based per stage,
+    with main iterations numbered as in the numbered DS checkpoint filenames.
     As of March 23rd 2026, the speed is about 6.5 seconds per seed point, ~1.5 h to finish 1 grain map, to be further speed up
     
     Computing speed tested on March 28th, 2026s
@@ -3567,9 +3570,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
 
     # iterative reconstruction by decreasing the dmin to generate seeding points
     run_times = []
-    seed_history = {}
-    tested_seeds = _tested_seed_positions(seed_history, OR, OR_nr, OR_gridsize, Nr_to_select,
-                                          minComp, chunk_size_for_recon)
+    seed_history = _SeedHistory()
     for i, dmin in enumerate(dmins):
         start = time.perf_counter()
         logging.info("***************************************** iter {} with dmin = {} pixels ******************************************".format(i+istart_to_save, dmin))
@@ -3582,7 +3583,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
             # mask_to_recon = DS['completeness'] < TrustComp
             mask_to_recon = create_completeness_mask(DS['completeness'], threshold=TrustComp, dmin=np.max([dmin/4, 3])) # also exclude voxels close to (at least >= 3 pixels) high completeness voxels
             proposed = generate_seeding_points(mask_to_recon, dmin, plot_flag=plot_flag, verbose=verbose)
-        pending = _unique_final_seeds(proposed, tested_seeds)
+        pending = _unique_final_seeds(proposed, seed_history.tested)
         logging.info('Main seeds (dmin=%s): %d proposed, %d new, %d repeated.',
                      dmin, len(proposed), len(pending), len(proposed)-len(pending))
         if not len(pending):
@@ -3615,7 +3616,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
             fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR, pos0 = pos0,
                                                                            hkls_sf = hkls_sf, y0=y0, is_um_by_default=is_um_by_default,
                                                                            int_factor=int_factor, tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
-                                                                           sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose,
+                                                                           sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose,
                                                                            _cache=_cache)
             if verbose >= 2 and plot_flag:
                 plt.figure()
@@ -3632,7 +3633,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
             fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR_all, pos0 = pos0,
                                                                            hkls_sf = hkls_sf, y0=y0, is_um_by_default=is_um_by_default,
                                                                            int_factor=int_factor, tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
-                                                                           sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose,
+                                                                           sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose,
                                                                            _cache=_cache)
             if verbose >= 2 and plot_flag:
                 plt.figure()
@@ -3658,7 +3659,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                 fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR_all, pos0 = pos0,
                                                                                hkls_sf = hkls_sf, y0=y0, is_um_by_default=is_um_by_default,
                                                                                int_factor=int_factor, tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
-                                                                               sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose,
+                                                                               sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose,
                                                                                _cache=_cache)
                 ind = np.where(fwd_comp[:,2]>minComp)[0]
                 if len(ind) > 0:
@@ -3680,7 +3681,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                 fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR_all_candidates,
                                                                                pos0 = pos0, is_um_by_default = is_um_by_default, hkls_sf = hkls_sf,
                                                                                y0=y0, int_factor=int_factor, tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
-                                                                               sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose,
+                                                                               sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose,
                                                                                _cache=_cache)
                 if plot_flag:
                     plt.figure()
@@ -3703,11 +3704,11 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
             score = partial(cuda_forward_comp.ds_fwd_voxel, dset_file, phase_str, dsmax=dsmax,
                             tol_pixel=tol_pixel, sparse_cuda_dict=sparse_cuda_dict, hkls_sf=hkls_sf, y0=y0,
                             is_um_by_default=is_um_by_default, sample_mask_file=sample_mask_file,
-                            intensity_drop_off=intensity_drop_off, twin_recon=twin_recon, verbose=verbose, _cache=_cache)
+                            intensity_drop_off=intensity_drop_off, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose, _cache=_cache)
             seed_yx = (int(pxy[j, 0]), int(pxy[j, 1]))
             DS = _score_regional_batches(DS, mask, seed_yx, sparse_cuda_dict['rows'].shape[0],
                                          orientation_batches, score, regional_tile_size, minComp, verbose)
-            tested_seeds.add(tuple(pxy[j]))
+            seed_history.record(pxy[j], pos0, 'main', i+istart_to_save)
             end_j = time.perf_counter()
             if verbose >= 0:
                 ind_mask = np.where(DS['mask'])
@@ -3732,6 +3733,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                             hout.create_dataset('recon_para/pxy_pixel', data = pxy)
                         if 'sxyz' in locals():
                             hout.create_dataset('recon_para/sxyz_mm', data = sxyz)
+                        seed_history.save(hout)
                         hout.create_dataset('recon_para/minComp', data = minComp)
                         hout.create_dataset('recon_para/TrustComp', data = TrustComp)
                         hout.create_dataset('recon_para/y0', data = y0)
@@ -3762,6 +3764,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                     hout.create_dataset('recon_para/pxy_pixel', data = pxy)
                 if 'sxyz' in locals():
                     hout.create_dataset('recon_para/sxyz_mm', data = sxyz)
+                seed_history.save(hout)
                 hout.create_dataset('recon_para/minComp', data = minComp)
                 hout.create_dataset('recon_para/TrustComp', data = TrustComp)
                 hout.create_dataset('recon_para/y0', data = y0)
@@ -3777,6 +3780,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
         logging.info("**********************************************************************")
         logging.info("I am asked to run {} times with fwd_recon_last_run".format(niter_for_last_run))
         for i in range(niter_for_last_run):
+            seed_history.final_iteration = i
             start = time.perf_counter()
             DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, pxy=seed_history, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin,
                                 dsmax = dsmax, hkls_sf=hkls_sf, y0 = y0, is_um_by_default = is_um_by_default, int_factor = int_factor, tol_pixel = tol_pixel, OR = OR, dmin = dmin, minComp = minComp, TrustComp = TrustComp,
@@ -3795,6 +3799,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                         hout.create_dataset('recon_para/pxy_pixel', data = pxy)
                     if 'sxyz' in locals():
                         hout.create_dataset('recon_para/sxyz_mm', data = sxyz)
+                    seed_history.save(hout)
                     hout.create_dataset('recon_para/minComp', data = minComp)
                     hout.create_dataset('recon_para/TrustComp', data = TrustComp)
                     hout.create_dataset('recon_para/run_time_in_seconds', data = end-start)
@@ -3833,6 +3838,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
                 hout.create_dataset('recon_para/pxy_pixel', data = pxy)
             if 'sxyz' in locals():
                 hout.create_dataset('recon_para/sxyz_mm', data = sxyz)
+            seed_history.save(hout)
             hout.create_dataset('recon_para/minComp', data = minComp)
             hout.create_dataset('recon_para/TrustComp', data = TrustComp)
             hout.create_dataset('recon_para/y0', data = y0)
@@ -3845,8 +3851,31 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
     return DS
 
 
+class _SeedHistory(object):
+    """Keep tested coordinates and ordered results for one fixed orientation search."""
+
+    def __init__(self):
+        self.tested = set()
+        self.records = []
+        self.final_iteration = 0
+
+    def record(self, pixel, position, stage, iteration):
+        """Record a completed seed in (row, column) pixels and sample (x, y, z) mm."""
+        point = tuple(pixel)
+        self.tested.add(point)
+        self.records.append((point, tuple(position), stage, iteration))
+
+    def save(self, hout):
+        """Write one row per evaluated seed, including correctly shaped empty arrays."""
+        rows = np.asarray(self.records, dtype=[('pxy_pixel', np.int64, (2,)), ('sxyz_mm', np.float64, (3,)),
+                                               ('stage', 'S5'), ('iteration', np.int64)])
+        group = hout.create_group('recon_para/seed_history')
+        for name in rows.dtype.names:
+            group.create_dataset(name, data=rows[name])
+
+
 def _tested_seed_positions(history, OR, OR_nr, OR_gridsize, Nr_to_select, minComp, chunk_size_for_recon):
-    """Return the run-local coordinate set for one global and local orientation search."""
+    """Identify equivalent searches for external callers sharing a dict across pools."""
     # CUDA scores float32 matrices. Ignore ordering, duplicate rows and signed zero.
     rows = np.unique(np.asarray(OR['U'], dtype=np.float32).reshape(-1, 9), axis=0)
     rows[rows == 0] = 0.
@@ -3890,6 +3919,7 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         pxy: Explicit (row, column) seeds, or None for automatic selection.
             Pass a run-local dict for automatic passes with different orientation
             pools, or a set of tested (row, column) pairs for one fixed search.
+            Built-in workflows pass _SeedHistory for a fixed pool with ordered logging.
             Only evaluated seeds are recorded. Keep geometry and data fixed.
         is_um_by_default (bool): flag of y0 default unit
         int_factor (float): intensity pre-factor
@@ -3989,6 +4019,9 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
     if OR is None:
         OR = ori_discretize_mtex(ucell.spacegroup, plot_flag=False, verbose=verbose)
         
+    history = pxy if isinstance(pxy, _SeedHistory) else None
+    if history is not None:
+        pxy = history.tested
     if isinstance(pxy, dict):
         tested_seeds = _tested_seed_positions(pxy, OR, OR_nr, OR_gridsize, Nr_to_select,
                                               minComp, chunk_size_for_recon)
@@ -4055,7 +4088,7 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR, pos0 = pos0, hkls_sf=hkls_sf,
                                                                        y0=y0, is_um_by_default=is_um_by_default, int_factor=int_factor, tol_pixel=tol_pixel,
                                                                        max_grid_dim = max_grid_dim, chunk_size=chunk_size,
-                                                                       sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose)
+                                                                       sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
         if verbose >= 2 and plot_flag:
             plt.figure()
             plt.hist(fwd_comp[:,2])
@@ -4071,7 +4104,7 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR_all, pos0 = pos0,
                                                                        hkls_sf=hkls_sf, y0=y0, is_um_by_default=is_um_by_default, int_factor=int_factor,
                                                                        tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
-                                                                       sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose)
+                                                                       sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
         if verbose >= 2 and plot_flag:
             plt.figure()
             plt.hist(fwd_comp[:,2])
@@ -4095,7 +4128,7 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
             # try one more time with a different sampling
             fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR_all, pos0 = pos0, hkls_sf = hkls_sf,
                                                                        y0=y0, is_um_by_default=is_um_by_default, int_factor=int_factor, tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
-                                                                       sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose)
+                                                                       sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
             ind = np.where(fwd_comp[:,2]>minComp)[0]
             if len(ind) > 0:
                 U_candidates = U_list[ind,:,:]
@@ -4115,7 +4148,7 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
             # third computation of the completeness for the seeding point
             fwd_comp, U_list, B_list, pos_list = fwd_comp_for_one_position(dset_file, phase_str, sample_mask_file = sample_mask_file, dsmax = dsmax, OR = OR_all_candidates, pos0 = pos0, hkls_sf=hkls_sf,
                                                                            y0=y0, is_um_by_default=is_um_by_default, int_factor=int_factor, tol_pixel=tol_pixel, max_grid_dim = max_grid_dim, chunk_size=chunk_size,
-                                                                           sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose)
+                                                                           sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
             if plot_flag:
                 plt.figure()
                 plt.hist(fwd_comp[:,2])
@@ -4137,11 +4170,14 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         score = partial(cuda_forward_comp.ds_fwd_voxel, dset_file, phase_str, dsmax=dsmax, voxel_size=voxel_size,
                         tol_pixel=tol_pixel, sparse_cuda_dict=sparse_cuda_dict, hkls_sf=hkls_sf, y0=y0,
                         is_um_by_default=is_um_by_default, sample_mask_file=sample_mask_file,
-                        intensity_drop_off=intensity_drop_off, twin_recon=twin_recon, verbose=verbose)
+                        intensity_drop_off=intensity_drop_off, f2scan=f2scan, twin_recon=twin_recon, verbose=verbose)
         seed_yx = (int(pxy[j, 0]), int(pxy[j, 1]))
         DS = _score_regional_batches(DS, mask, seed_yx, sparse_cuda_dict['rows'].shape[0],
                                      orientation_batches, score, regional_tile_size, minComp, verbose)
-        tested_seeds.add(tuple(pxy[j]))
+        if history is None:
+            tested_seeds.add(tuple(pxy[j]))
+        else:
+            history.record(pxy[j], pos0, 'final', history.final_iteration)
         comp_loss = 1. - np.nansum(DS['completeness'][sample], dtype=np.float64)/nr_total
         if abs(comp_loss0 - comp_loss) <= 1e-5:
             niter_no_improvement += 1
@@ -4690,14 +4726,15 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
                 logging.info("No candidate is found for iteration {}*{}.".format(i, j))
 
     # try the last run by putting seeding points in the region constituting the lowest thres_comp_frac of total voxels
+    seed_history = _SeedHistory()
     try:
         dmin = max(int(mask.shape[0]/20), 3)
         logging.info("**********************************************************************")
         logging.info("**********************************************************************")
         logging.info("I am asked to run {} times with fwd_recon_last_run".format(niter_for_last_run))
         OR_rest = {'U': U_rest, 'len': len(U_rest)}
-        seed_history = {}
         for i in range(niter_for_last_run):
+            seed_history.final_iteration = i
             if OR_rest['len'] == 0:
                 logging.info("No remaining orientations; skipping the final runs.")
                 break
@@ -4715,6 +4752,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
                     for key, value in DS.items():
                         if not isinstance(value, dict):
                             hout.create_dataset(key, data = value)
+                    seed_history.save(hout)
                     hout.create_dataset('recon_para/minComp', data = minComp)
                     hout.create_dataset('recon_para/tol_angles', data = tol_angles)
                     hout.create_dataset('recon_para/tol_comps', data = tol_comps)
@@ -4748,6 +4786,7 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
             for key, value in DS.items():
                 if not isinstance(value, dict):
                     hout.create_dataset(key, data = value)
+            seed_history.save(hout)
             hout.create_dataset('recon_para/minComp', data = minComp)
             hout.create_dataset('recon_para/tol_angles', data = tol_angles)
             hout.create_dataset('recon_para/tol_comps', data = tol_comps)
@@ -5310,13 +5349,14 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
     OR_rest = {'U': U_rest, 'len': len(U_rest)}
 
     # try the last run by putting seeding points in the region constituting the lowest thres_comp_frac of total voxels
+    seed_history = _SeedHistory()
     try:
         dmin = max(int(mask.shape[0]/20), 3)
         logging.info("**********************************************************************")
         logging.info("**********************************************************************")
         logging.info("I am asked to run {} times with fwd_recon_last_run".format(niter_for_last_run))
-        seed_history = {}
         for i in range(niter_for_last_run):
+            seed_history.final_iteration = i
             if OR_rest['len'] == 0:
                 logging.info("No remaining orientations; skipping the final runs.")
                 break
@@ -5334,6 +5374,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
                     for key, value in DS.items():
                         if not isinstance(value, dict):
                             hout.create_dataset(key, data = value)
+                    seed_history.save(hout)
                     hout.create_dataset('recon_para/minComp', data = minComp)
                     hout.create_dataset('recon_para/hkl_tols', data = hkl_tols)
                     hout.create_dataset('recon_para/fracs', data = fracs)
@@ -5369,6 +5410,7 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
             for key, value in DS.items():
                 if not isinstance(value, dict):
                     hout.create_dataset(key, data = value)
+            seed_history.save(hout)
             hout.create_dataset('recon_para/minComp', data = minComp)
             hout.create_dataset('recon_para/hkl_tols', data = hkl_tols)
             hout.create_dataset('recon_para/fracs', data = fracs)
