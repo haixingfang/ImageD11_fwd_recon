@@ -21,6 +21,7 @@ except Exception as e:
     print("no CUDA-capable device")
     print(e)
 import atexit
+import hashlib
 import numpy as np
 from scipy.spatial import KDTree
 from scipy.ndimage import distance_transform_edt
@@ -3395,6 +3396,8 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
     """
     Iteratively generate a list of seeding points for indexing and reconstructing
     calls cuda code in cuda_forward_comp.py
+    Main and final passes share tested seed coordinates for each orientation
+    search within this invocation. A new reconstruction starts with empty history.
     As of March 23rd 2026, the speed is about 6.5 seconds per seed point, ~1.5 h to finish 1 grain map, to be further speed up
     
     Computing speed tested on March 28th, 2026s
@@ -3564,6 +3567,9 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
 
     # iterative reconstruction by decreasing the dmin to generate seeding points
     run_times = []
+    seed_history = {}
+    tested_seeds = _tested_seed_positions(seed_history, OR, OR_nr, OR_gridsize, Nr_to_select,
+                                          minComp, chunk_size_for_recon)
     for i, dmin in enumerate(dmins):
         start = time.perf_counter()
         logging.info("***************************************** iter {} with dmin = {} pixels ******************************************".format(i+istart_to_save, dmin))
@@ -3571,21 +3577,24 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
             logging.warning("dmin = {} may be too small !!!".format(dmin))
         # generate sample positions xyz [mm]
         if DS is None:
-            pxy = generate_seeding_points(mask, dmin, plot_flag=plot_flag, verbose=verbose)
+            proposed = generate_seeding_points(mask, dmin, plot_flag=plot_flag, verbose=verbose)
         else:
             # mask_to_recon = DS['completeness'] < TrustComp
             mask_to_recon = create_completeness_mask(DS['completeness'], threshold=TrustComp, dmin=np.max([dmin/4, 3])) # also exclude voxels close to (at least >= 3 pixels) high completeness voxels
-            pxy = generate_seeding_points(mask_to_recon, dmin, plot_flag=plot_flag, verbose=verbose)
-            if len(pxy) == 0:
-                logging.warning("No seeding points found, skipping this iteration")
-                continue
-            if plot_flag:
-                f, a = plt.subplots(1, 2, sharex=True, sharey=True, figsize=(12,6))
-                a[0].imshow(DS['completeness'][0,:,:], origin = 'lower')
-                a[0].scatter(pxy[:, 1], pxy[:, 0], c='red', s=30, alpha=0.8, label= '{} points'.format(len(pxy)))
-                a[0].set_title('(a) Completeness')
-                a[1].imshow(DS['intensity'][0,:,:], origin = 'lower')
-                a[1].set_title('(b) Intensity')
+            proposed = generate_seeding_points(mask_to_recon, dmin, plot_flag=plot_flag, verbose=verbose)
+        pending = _unique_final_seeds(proposed, tested_seeds)
+        logging.info('Main seeds (dmin=%s): %d proposed, %d new, %d repeated.',
+                     dmin, len(proposed), len(pending), len(proposed)-len(pending))
+        if not len(pending):
+            continue
+        pxy = pending
+        if DS is not None and plot_flag:
+            f, a = plt.subplots(1, 2, sharex=True, sharey=True, figsize=(12,6))
+            a[0].imshow(DS['completeness'][0,:,:], origin = 'lower')
+            a[0].scatter(pxy[:, 1], pxy[:, 0], c='red', s=30, alpha=0.8, label= '{} points'.format(len(pxy)))
+            a[0].set_title('(a) Completeness')
+            a[1].imshow(DS['intensity'][0,:,:], origin = 'lower')
+            a[1].set_title('(b) Intensity')
         if len(mask.shape) == 2:
             sxyz = convert_pxy2sxy(pxy, pixelsize=(voxel_size, voxel_size), dim=(mask.shape[0], mask.shape[1]), is_um_by_default=is_um_by_default)
         elif len(mask.shape) == 3:
@@ -3698,6 +3707,7 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
             seed_yx = (int(pxy[j, 0]), int(pxy[j, 1]))
             DS = _score_regional_batches(DS, mask, seed_yx, sparse_cuda_dict['rows'].shape[0],
                                          orientation_batches, score, regional_tile_size, minComp, verbose)
+            tested_seeds.add(tuple(pxy[j]))
             end_j = time.perf_counter()
             if verbose >= 0:
                 ind_mask = np.where(DS['mask'])
@@ -3766,10 +3776,9 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
         logging.info("**********************************************************************")
         logging.info("**********************************************************************")
         logging.info("I am asked to run {} times with fwd_recon_last_run".format(niter_for_last_run))
-        tested_seeds = set()
         for i in range(niter_for_last_run):
             start = time.perf_counter()
-            DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, pxy=tested_seeds, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin,
+            DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, pxy=seed_history, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin,
                                 dsmax = dsmax, hkls_sf=hkls_sf, y0 = y0, is_um_by_default = is_um_by_default, int_factor = int_factor, tol_pixel = tol_pixel, OR = OR, dmin = dmin, minComp = minComp, TrustComp = TrustComp,
                                 chunk_size_for_recon = chunk_size_for_recon, intensity_drop_off = intensity_drop_off, Nr_to_select = Nr_to_select, merge_flag = merge_flag, min_misori = min_misori,
                                 OR_nr = OR_nr, OR_gridsize = OR_gridsize, max_grid_dim = max_grid_dim, chunk_size = chunk_size, sparse_cuda_dict = sparse_cuda_dict, cuda_peakfile = cuda_peakfile,
@@ -3836,6 +3845,16 @@ def fwd_recon(dset_file, phase_str, DS = None, sample_mask_file = None, phase_id
     return DS
 
 
+def _tested_seed_positions(history, OR, OR_nr, OR_gridsize, Nr_to_select, minComp, chunk_size_for_recon):
+    """Return the run-local coordinate set for one global and local orientation search."""
+    # CUDA scores float32 matrices. Ignore ordering, duplicate rows and signed zero.
+    rows = np.unique(np.asarray(OR['U'], dtype=np.float32).reshape(-1, 9), axis=0)
+    rows[rows == 0] = 0.
+    pool = hashlib.sha256(np.ascontiguousarray(rows)).digest()
+    key = (pool, OR_nr, OR_gridsize, Nr_to_select, minComp, chunk_size_for_recon)
+    return history.setdefault(key, set())
+
+
 def _unique_final_seeds(pxy, tested):
     """Keep untested (row, column) seeds in priority order, without marking them tested."""
     pxy = np.asarray(pxy).reshape(-1, 2)
@@ -3869,8 +3888,9 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         dsmax (float): maximum d-star [angstrom^-1]
         y0 (float): shift of center-of-rotation in microns
         pxy: Explicit (row, column) seeds, or None for automatic selection.
-            Pass a run-local set of tested (row, column) pairs for successive
-            automatic passes. Only evaluated seeds are added to the set.
+            Pass a run-local dict for automatic passes with different orientation
+            pools, or a set of tested (row, column) pairs for one fixed search.
+            Only evaluated seeds are recorded. Keep geometry and data fixed.
         is_um_by_default (bool): flag of y0 default unit
         int_factor (float): intensity pre-factor
         tol_pixel (float): tolerance for pixel position difference to be accepted as matched
@@ -3969,8 +3989,12 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
     if OR is None:
         OR = ori_discretize_mtex(ucell.spacegroup, plot_flag=False, verbose=verbose)
         
-    tested_seeds = pxy if isinstance(pxy, set) else set()
-    if pxy is None or isinstance(pxy, set):
+    if isinstance(pxy, dict):
+        tested_seeds = _tested_seed_positions(pxy, OR, OR_nr, OR_gridsize, Nr_to_select,
+                                              minComp, chunk_size_for_recon)
+    else:
+        tested_seeds = pxy if isinstance(pxy, set) else set()
+    if pxy is None or isinstance(pxy, (set, dict)):
         comp = DS['completeness'][DS['completeness'] > 0]
         if not comp.size:
             logging.warning('No positive completeness values for automatic final seeding.')
@@ -4032,7 +4056,6 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
                                                                        y0=y0, is_um_by_default=is_um_by_default, int_factor=int_factor, tol_pixel=tol_pixel,
                                                                        max_grid_dim = max_grid_dim, chunk_size=chunk_size,
                                                                        sparse_cuda_dict=sparse_cuda_dict, cuda_peakfile=cuda_peakfile, plot_flag=plot_flag, twin_recon=twin_recon, verbose=verbose)
-        tested_seeds.add(tuple(pxy[j]))
         if verbose >= 2 and plot_flag:
             plt.figure()
             plt.hist(fwd_comp[:,2])
@@ -4118,6 +4141,7 @@ def fwd_recon_last_run(dset_file, phase_str, DS, thres_comp_frac = 0.2, sample_m
         seed_yx = (int(pxy[j, 0]), int(pxy[j, 1]))
         DS = _score_regional_batches(DS, mask, seed_yx, sparse_cuda_dict['rows'].shape[0],
                                      orientation_batches, score, regional_tile_size, minComp, verbose)
+        tested_seeds.add(tuple(pxy[j]))
         comp_loss = 1. - np.nansum(DS['completeness'][sample], dtype=np.float64)/nr_total
         if abs(comp_loss0 - comp_loss) <= 1e-5:
             niter_no_improvement += 1
@@ -4672,13 +4696,13 @@ def fwd_recon_G(dset_file, phase_str, cf_strong = None, cf_4d_flag = False, cf_s
         logging.info("**********************************************************************")
         logging.info("I am asked to run {} times with fwd_recon_last_run".format(niter_for_last_run))
         OR_rest = {'U': U_rest, 'len': len(U_rest)}
-        tested_seeds = set()
+        seed_history = {}
         for i in range(niter_for_last_run):
             if OR_rest['len'] == 0:
                 logging.info("No remaining orientations; skipping the final runs.")
                 break
             start = time.perf_counter()
-            DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, pxy=tested_seeds, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin, dsmax = dsmax,
+            DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, pxy=seed_history, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin, dsmax = dsmax,
                             y0 = y0, is_um_by_default = is_um_by_default, tol_pixel = tol_pixel, OR = OR_rest, dmin = dmin, minComp = minComp, chunk_size_for_recon = chunk_size_for_recon, max_points_per_iter = max_points_per_iter, hkls_sf = hkls_sf,
                             intensity_drop_off = intensity_drop_off, Nr_to_select = Nr_to_select, merge_flag = merge_flag, min_misori = min_misori, OR_nr = OR_nr, OR_gridsize = OR_gridsize,
                             max_grid_dim = max_grid_dim, chunk_size = chunk_size, sparse_cuda_dict = sparse_cuda_dict, cuda_peakfile = cuda_peakfile, f2scan = f2scan, twin_recon = twin_recon,
@@ -5291,13 +5315,13 @@ def fwd_recon_indexer(dset_file, phase_str, cf_strong = None, cf_4d_flag = True,
         logging.info("**********************************************************************")
         logging.info("**********************************************************************")
         logging.info("I am asked to run {} times with fwd_recon_last_run".format(niter_for_last_run))
-        tested_seeds = set()
+        seed_history = {}
         for i in range(niter_for_last_run):
             if OR_rest['len'] == 0:
                 logging.info("No remaining orientations; skipping the final runs.")
                 break
             start = time.perf_counter()
-            DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, pxy=tested_seeds, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin, dsmax = dsmax,
+            DS = fwd_recon_last_run(dset_file, phase_str, DS=DS, pxy=seed_history, thres_comp_frac = thres_comp_frac, sample_mask_file = sample_mask_file, phase_id = phase_id, voxel_size = voxel_size, dsmin = dsmin, dsmax = dsmax,
                             y0 = y0, is_um_by_default = is_um_by_default, tol_pixel = tol_pixel, OR = OR_rest, dmin = dmin, minComp = minComp, chunk_size_for_recon = chunk_size_for_recon, max_points_per_iter = max_points_per_iter, hkls_sf = hkls_sf,
                             intensity_drop_off = intensity_drop_off, Nr_to_select = Nr_to_select, merge_flag = merge_flag, min_misori = min_misori, OR_nr = OR_nr, OR_gridsize = OR_gridsize,
                             max_grid_dim = max_grid_dim, chunk_size = chunk_size, sparse_cuda_dict = sparse_cuda_dict, cuda_peakfile = cuda_peakfile, f2scan=f2scan, twin_recon = twin_recon,
